@@ -1,6 +1,8 @@
 import os
 from pathlib import Path
 
+from django.utils.csp import CSP
+
 BASE_DIR = Path(__file__).resolve().parent.parent
 
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-insecure-key-change-in-production")
@@ -14,12 +16,22 @@ INSTALLED_APPS = [
 
 MIDDLEWARE = [
     "django.middleware.security.SecurityMiddleware",
+    "django.middleware.csp.ContentSecurityPolicyMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.middleware.common.CommonMiddleware",
     "trionyx_ui.middleware.RequestLoggingMiddleware",
     "trionyx_ui.middleware.PromptRateLimitMiddleware",
 ]
+
+# Agent text and tool results are rendered as markdown, and a markdown image
+# becomes an <img> the operator's browser loads on sight. Restricting img-src
+# to same-origin stops an agent from exfiltrating data by encoding it into a
+# remote image URL, which would sidestep its `network:` policy. Views that
+# set their own CSP (sandboxed session pages) keep it.
+SECURE_CSP = {
+    "img-src": [CSP.SELF, "data:"],
+}
 
 ROOT_URLCONF = "trionyx_ui.urls"
 
