@@ -97,6 +97,46 @@ defmodule TriOnyx.ConnectorHandlerTest do
       assert decoded["type"] == "error"
       assert decoded["message"] =~ "already registered"
     end
+
+    # .env.example ships `TRI_ONYX_CONNECTOR_TOKEN=` and docker-compose passes
+    # it through, so an unfilled deployment configures the token as "". That
+    # must fail closed, not authenticate every client that omits the token.
+    test "empty configured token rejects tokenless and empty-token registration",
+         %{state: state} do
+      Application.put_env(:tri_onyx, :connector_token, "")
+
+      for frame_fields <- [%{}, %{"token" => ""}] do
+        frame =
+          %{"type" => "register", "connector_id" => "rogue", "platform" => "matrix"}
+          |> Map.merge(frame_fields)
+          |> Jason.encode!()
+
+        assert {:push, [{:text, reply}], new_state} =
+                 ConnectorHandler.handle_in({frame, [opcode: :text]}, state)
+
+        assert new_state.authenticated == false,
+               "connector authenticated with #{inspect(frame_fields)} while the " <>
+                 "configured token is empty — auth must fail closed"
+
+        assert Jason.decode!(reply)["type"] == "error"
+      end
+    end
+
+    test "non-string token is rejected without crashing", %{state: state} do
+      frame =
+        Jason.encode!(%{
+          "type" => "register",
+          "connector_id" => "matrix-1",
+          "platform" => "matrix",
+          "token" => 12_345
+        })
+
+      assert {:push, [{:text, reply}], new_state} =
+               ConnectorHandler.handle_in({frame, [opcode: :text]}, state)
+
+      assert Jason.decode!(reply)["type"] == "error"
+      assert new_state.authenticated == false
+    end
   end
 
   describe "unauthenticated message handling" do

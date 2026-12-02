@@ -144,7 +144,7 @@ defmodule TriOnyx.ConnectorHandler do
 
     expected_token = Application.get_env(:tri_onyx, :connector_token)
 
-    if expected_token != nil and token == expected_token do
+    if valid_connector_token?(token, expected_token) do
       Logger.info("ConnectorHandler: connector #{connector_id} (#{platform}) authenticated")
 
       register_connector(connector_id, platform)
@@ -827,6 +827,17 @@ defmodule TriOnyx.ConnectorHandler do
   end
 
   # --- Private Helpers ---
+
+  # Fails closed when no token is configured — including an empty one, which
+  # is what an unfilled `TRI_ONYX_CONNECTOR_TOKEN=` in .env yields — and
+  # compares in constant time so the secret can't be recovered by timing.
+  @spec valid_connector_token?(term(), term()) :: boolean()
+  defp valid_connector_token?(token, expected)
+       when is_binary(token) and is_binary(expected) and expected != "" do
+    byte_size(token) == byte_size(expected) and :crypto.hash_equals(token, expected)
+  end
+
+  defp valid_connector_token?(_token, _expected), do: false
 
   @spec trust_to_trigger(map()) :: atom()
   defp trust_to_trigger(%{"level" => "verified"}), do: :verified_input
