@@ -67,6 +67,7 @@ CLAUDE_CODE_OAUTH_TOKEN=your-oauth-token-here
 
 # Required — shared secret between gateway and connector
 # Generate one: openssl rand -hex 32
+# Left empty, the gateway rejects every connector registration.
 TRI_ONYX_CONNECTOR_TOKEN=your-generated-token
 
 # Required if using Matrix
