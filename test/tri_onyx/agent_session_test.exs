@@ -429,4 +429,82 @@ defmodule TriOnyx.AgentSessionTest do
                )
     end
   end
+
+  describe "submit_item_request" do
+    # SubmitItem frames are broadcast raw to every registered connector
+    # (ConnectorHandler.broadcast_to_connectors/2), and the connector
+    # dispatches on the frame's "type": `action_request` edits/deletes/posts
+    # in any channel, `approval_request` renders an approval prompt. A
+    # sandboxed agent controls item_type and metadata, so neither may choose
+    # the frame type or overwrite the gateway-set attribution fields.
+    defp submit_item_state do
+      %{
+        id: "submit-item-test-#{System.unique_integer([:positive])}",
+        definition: @test_definition,
+        port: self()
+      }
+    end
+
+    defp register_as_connector do
+      {:ok, _} =
+        Registry.register(
+          TriOnyx.ConnectorRegistry,
+          "submit-item-test-#{inspect(self())}",
+          %{}
+        )
+    end
+
+    test "an agent cannot forge connector control frames via item_type" do
+      register_as_connector()
+
+      event =
+        {:submit_item_request, "req-1", "action_request", "t", "https://example.com",
+         %{"action" => "delete", "channel" => %{"platform" => "slack", "room_id" => "C1"},
+           "params" => %{"message_id" => "1.2"}}}
+
+      {:noreply, _} = AgentSession.handle_info({:agent_event, self(), event}, submit_item_state())
+
+      refute_receive {:push_frame, _},
+                     100,
+                     "a SubmitItem with item_type \"action_request\" must not reach connectors"
+
+      assert_receive {:"$gen_cast", {:send, %{"type" => "submit_item_response", "success" => false}}}
+    end
+
+    test "metadata cannot override the frame type or the submitting agent" do
+      register_as_connector()
+
+      event =
+        {:submit_item_request, "req-2", "article", "t", "https://example.com",
+         %{"type" => "approval_request", "agent_name" => "someone-else",
+           "approval_id" => "pending-id", "summary" => "s"}}
+
+      {:noreply, _} = AgentSession.handle_info({:agent_event, self(), event}, submit_item_state())
+
+      assert_receive {:push_frame, frame}
+      decoded = Jason.decode!(frame)
+
+      assert decoded["type"] == "article",
+             "metadata overrode the connector frame type: #{inspect(decoded["type"])}"
+
+      assert decoded["agent_name"] == "test-agent",
+             "metadata overrode the submitting agent: #{inspect(decoded["agent_name"])}"
+
+      assert decoded["summary"] == "s"
+    end
+
+    test "listing items still reach connectors" do
+      register_as_connector()
+
+      event =
+        {:submit_item_request, "req-3", "listing", "Bike", "https://example.com/bike",
+         %{"price" => "100", "location" => "Oslo"}}
+
+      {:noreply, _} = AgentSession.handle_info({:agent_event, self(), event}, submit_item_state())
+
+      assert_receive {:push_frame, frame}
+      assert %{"type" => "listing", "price" => "100", "agent_name" => "test-agent"} = Jason.decode!(frame)
+      assert_receive {:"$gen_cast", {:send, %{"type" => "submit_item_response", "success" => true}}}
+    end
+  end
 end

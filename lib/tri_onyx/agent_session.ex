@@ -32,6 +32,11 @@ defmodule TriOnyx.AgentSession do
   alias TriOnyx.Triggers.InterAgent
   alias TriOnyx.Workspace
 
+  # SubmitItem types the connectors render (ConnectorHandler maps exactly
+  # these to frames). Anything else would let the agent pick the type of a
+  # frame broadcast raw to every connector.
+  @submit_item_types ~w(article listing)
+
   @type t :: %{
           id: String.t(),
           definition: AgentDefinition.t(),
@@ -850,31 +855,24 @@ defmodule TriOnyx.AgentSession do
     )
 
     # Validate required fields
-    if item_type == "" or title == "" or url == "" do
-      AgentPort.send_submit_item_response(
-        state.port, req_id, false, "type, title, and url are required"
-      )
-    else
-      # Respond immediately — the item will be delivered asynchronously via EventBus
-      AgentPort.send_submit_item_response(state.port, req_id, true, "")
+    cond do
+      item_type == "" or title == "" or url == "" ->
+        AgentPort.send_submit_item_response(
+          state.port, req_id, false, "type, title, and url are required"
+        )
 
-      item_event = Map.merge(%{
-        "type" => item_type,
-        "agent_name" => state.definition.name,
-        "title" => title,
-        "url" => url
-      }, metadata)
+      # The item is broadcast raw to every connector, which dispatches on
+      # its "type" (`action_request`, `approval_request`, ... are control
+      # frames). Only the item types connectors render may pass.
+      item_type not in @submit_item_types ->
+        AgentPort.send_submit_item_response(
+          state.port, req_id, false,
+          "unsupported item type #{inspect(item_type)}; expected one of: " <>
+            Enum.join(@submit_item_types, ", ")
+        )
 
-      broadcast_event(state, item_event)
-
-      # Push to connectors so the item reaches Matrix/Slack. Connectors
-      # already receiving this session via EventBus (e.g. after a user
-      # message joined a running cron session) are skipped — they deliver
-      # the item through their subscription.
-      TriOnyx.ConnectorHandler.broadcast_to_connectors(
-        Jason.encode!(item_event),
-        unless_subscribed_to: state.id
-      )
+      true ->
+        submit_item(state, req_id, item_type, title, url, metadata)
     end
 
     {:noreply, state}
@@ -1883,6 +1881,33 @@ defmodule TriOnyx.AgentSession do
     if subs != [] do
       AgentPort.send_bcp_subscriptions_active(port, subs)
     end
+  end
+
+  # Gateway-set fields are merged last so agent-supplied metadata can extend
+  # the item but never re-type it or re-attribute it to another agent.
+  @spec submit_item(map(), String.t(), String.t(), String.t(), String.t(), map()) :: :ok
+  defp submit_item(state, req_id, item_type, title, url, metadata) do
+    # Respond immediately — the item will be delivered asynchronously via EventBus
+    AgentPort.send_submit_item_response(state.port, req_id, true, "")
+
+    item_event =
+      Map.merge(metadata, %{
+        "type" => item_type,
+        "agent_name" => state.definition.name,
+        "title" => title,
+        "url" => url
+      })
+
+    broadcast_event(state, item_event)
+
+    # Push to connectors so the item reaches Matrix/Slack. Connectors
+    # already receiving this session via EventBus (e.g. after a user
+    # message joined a running cron session) are skipped — they deliver
+    # the item through their subscription.
+    TriOnyx.ConnectorHandler.broadcast_to_connectors(
+      Jason.encode!(item_event),
+      unless_subscribed_to: state.id
+    )
   end
 
   @spec broadcast_event(t(), map()) :: :ok
