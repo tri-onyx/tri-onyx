@@ -184,7 +184,9 @@ Parked `/authorize` transactions are capped too (64, oldest evicted first), so
 The `/authorize` redirect sets an `mcp_txn` cookie (`HttpOnly; Secure;
 SameSite=Lax; Path=/login`) mirroring the parked transaction id. `/login`
 refuses any transaction the presenting browser does not hold the cookie for.
-This closes the pre-staged-transaction phish: an attacker who starts an OAuth
+The cookie is only set when `/authorize` redirects to this server's own
+`/login` page — never for an error redirect to the client's callback, whose
+query string is client-chosen. This closes the pre-staged-transaction phish: an attacker who starts an OAuth
 flow from their own claude.ai account and lures the operator to the genuine
 login link gets nothing — the operator's browser lacks the attacker's cookie.
 The consent page also shows the client id prefix and the exact redirect URI,
