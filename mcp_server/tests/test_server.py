@@ -382,6 +382,57 @@ def test_login_without_the_txn_cookie_is_refused(client, wired):
     assert provider._codes == {}
 
 
+def test_error_redirect_cannot_plant_a_txn_cookie_in_the_operators_browser(client, wired):
+    """The txn cookie is only minted for a redirect to *our* login page.
+
+    The redirect allowlist is compared without the query string, so a client can
+    register ``<allowed callback>?txn=<attacker txn>``. An /authorize request
+    that fails validation (here: a foreign ``resource``) is bounced to that
+    redirect URI with its query intact. If the cookie middleware mirrors any
+    ``txn`` it sees in a Location header, an attacker-hosted link plants the
+    attacker's pre-staged transaction in the operator's browser and the
+    pre-staged-transaction phish works again.
+    """
+    _config, provider, _mcp, _app = wired
+
+    # Attacker's browser: stage a transaction for the attacker's own client.
+    client_id = register_client(client).json()["client_id"]
+    location = authorize(client, client_id).headers["location"]
+    attacker_txn = parse_qs(urlsplit(location).query)["txn"][0]
+
+    planting_redirect = f"{CLAUDE_REDIRECT}?txn={attacker_txn}"
+    planter = register_client(client, redirect_uri=planting_redirect)
+    assert planter.status_code == 201, planter.text
+    planter_id = planter.json()["client_id"]
+
+    # Operator's browser: no cookies; lured into a failing /authorize request.
+    client.cookies.clear()
+    bounced = authorize(
+        client,
+        planter_id,
+        redirect_uri=planting_redirect,
+        resource="https://evil.test/mcp",
+    )
+    assert bounced.status_code == 302
+    assert not urlsplit(bounced.headers["location"]).path.endswith("/login")
+    assert "mcp_txn" not in bounced.headers.get("set-cookie", ""), (
+        "an /authorize response that does not redirect to the login page must "
+        "not set the txn-binding cookie: "
+        + bounced.headers.get("set-cookie", "")
+    )
+
+    response = client.post(
+        "/login",
+        data={"txn": attacker_txn, "password": OPERATOR_PASSWORD},
+        follow_redirects=False,
+    )
+    assert response.status_code == 400, (
+        "the operator completed a transaction staged in another browser"
+    )
+    assert "location" not in response.headers
+    assert provider._codes == {}
+
+
 def test_login_page_csp_allows_the_callback_redirect(client):
     """Chrome enforces form-action on the submission's redirect target — the
     callback origin must be allowed or the 302 to claude.ai is blocked."""

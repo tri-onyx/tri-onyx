@@ -617,12 +617,21 @@ class TxnCookieMiddleware:
     /authorize responds with a Location containing a ``txn`` parameter, that
     txn is mirrored into a cookie scoped to /login. POST /login refuses any
     transaction the presenting browser does not hold the cookie for.
+
+    Only a redirect to *this server's* login page counts. /authorize also
+    redirects to the client's registered redirect URI (with error parameters),
+    and that URI's query is client-chosen — the allowlist compares it without
+    the query — so a ``txn`` there is attacker data, not a parked transaction.
     """
 
-    def __init__(self, app: Any, *, secure: bool, max_age: int) -> None:
+    def __init__(
+        self, app: Any, *, secure: bool, max_age: int, login_url: str
+    ) -> None:
         self.app = app
         self.secure = secure
         self.max_age = max_age
+        login = urlsplit(login_url)
+        self._login_target = (login.scheme, login.netloc, login.path)
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope["type"] != "http" or scope["path"].rstrip("/") != "/authorize":
@@ -632,8 +641,10 @@ class TxnCookieMiddleware:
         async def send_with_cookie(message: Any) -> None:
             if message["type"] == "http.response.start":
                 headers = MutableHeaders(scope=message)
-                location = headers.get("location") or ""
-                txn = (parse_qs(urlsplit(location).query).get("txn") or [""])[0]
+                target = urlsplit(headers.get("location") or "")
+                txn = ""
+                if (target.scheme, target.netloc, target.path) == self._login_target:
+                    txn = (parse_qs(target.query).get("txn") or [""])[0]
                 if txn:
                     cookie = (
                         f"{TXN_COOKIE}={txn}; HttpOnly; SameSite=Lax; "
@@ -676,6 +687,7 @@ def build_app(config: McpConfig, mcp: MCPServer) -> Starlette:
         TxnCookieMiddleware,
         secure=config.public_url.startswith("https://"),
         max_age=config.auth.pending_authorization_ttl_seconds,
+        login_url=config.login_url,
     )
     app.add_middleware(
         RegisterRateLimitMiddleware,
