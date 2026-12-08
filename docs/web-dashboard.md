@@ -2,6 +2,8 @@
 
 The dashboard is a Django application (in `frontend/`) that runs as the `frontend` service in Docker Compose and is served at `http://127.0.0.1:8080`. It holds no state of its own — every page is rendered from the gateway's HTTP API (the frontend queries the gateway for agents, schema, approvals, and graph analysis at request time), and the chat view subscribes to the gateway's server-sent event stream for live session output.
 
+The dashboard has no login of its own: the loopback-only port binding is its access boundary. To keep DNS-rebinding pages from reaching it through the browser, it only answers requests whose `Host` header is `localhost`, `127.0.0.1` or `[::1]`. To serve it under another hostname (e.g. behind an authenticating reverse proxy), set `DJANGO_ALLOWED_HOSTS` to a comma-separated list of hostnames on the `frontend` service.
+
 ## Views
 
 ### Dashboard (`/`)

@@ -5,7 +5,16 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 
 SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", "dev-insecure-key-change-in-production")
 DEBUG = os.environ.get("DEBUG", "0") == "1"
-ALLOWED_HOSTS = ["*"]
+# The dashboard has no login; its only access boundary is the loopback port
+# binding in docker-compose.yml. Accepting any Host header would let a page
+# the operator visits DNS-rebind its own name to 127.0.0.1 and drive the
+# dashboard same-origin (CSRF checks Origin against Host, so they'd pass).
+# Set DJANGO_ALLOWED_HOSTS (comma-separated) to serve under another name.
+ALLOWED_HOSTS = [
+    h.strip()
+    for h in os.environ.get("DJANGO_ALLOWED_HOSTS", "localhost,127.0.0.1,[::1]").split(",")
+    if h.strip()
+]
 
 INSTALLED_APPS = [
     "django.contrib.staticfiles",
