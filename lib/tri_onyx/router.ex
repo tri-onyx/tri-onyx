@@ -1889,22 +1889,53 @@ defmodule TriOnyx.Router do
   defp format_network(hosts) when is_list(hosts), do: hosts
 
   # --- CORS Plug ---
+  #
+  # The API has no authentication of its own and is published on host
+  # loopback, so the browser's same-origin policy is what keeps arbitrary
+  # web pages the operator visits away from it. Only the dashboard's origin
+  # (which opens the SSE stream directly) is granted CORS access; any other
+  # browser-supplied Origin — including the opaque "null" origin of
+  # sandboxed agent pages — is refused outright, because "simple" requests
+  # (e.g. a text/plain POST) reach the handler without a preflight.
+  # Requests without an Origin header (frontend proxy, connectors, curl,
+  # top-level navigations) are unaffected.
+
+  @default_cors_origins ["http://localhost:8080", "http://127.0.0.1:8080"]
 
   @doc false
-  def cors(%Plug.Conn{method: "OPTIONS"} = conn, _opts) do
-    conn
-    |> put_resp_header("access-control-allow-origin", "*")
-    |> put_resp_header("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS")
-    |> put_resp_header("access-control-allow-headers", "content-type, authorization")
-    |> send_resp(204, "")
-    |> halt()
+  def cors(conn, _opts) do
+    case Plug.Conn.get_req_header(conn, "origin") do
+      [] ->
+        if conn.method == "OPTIONS", do: conn |> send_resp(204, "") |> halt(), else: conn
+
+      [origin | _] ->
+        if origin in cors_allowed_origins() do
+          conn = put_cors_headers(conn, origin)
+
+          if conn.method == "OPTIONS", do: conn |> send_resp(204, "") |> halt(), else: conn
+        else
+          Logger.warning(
+            "Router: rejected cross-origin #{conn.method} #{conn.request_path} from #{inspect(origin)}"
+          )
+
+          conn
+          |> put_resp_header("vary", "origin")
+          |> send_json(403, %{"error" => "forbidden_origin"})
+          |> halt()
+        end
+    end
   end
 
-  def cors(conn, _opts) do
+  defp put_cors_headers(conn, origin) do
     conn
-    |> put_resp_header("access-control-allow-origin", "*")
+    |> put_resp_header("access-control-allow-origin", origin)
+    |> put_resp_header("vary", "origin")
     |> put_resp_header("access-control-allow-methods", "GET, POST, PUT, DELETE, OPTIONS")
     |> put_resp_header("access-control-allow-headers", "content-type, authorization")
+  end
+
+  defp cors_allowed_origins do
+    Application.get_env(:tri_onyx, :cors_allowed_origins, @default_cors_origins)
   end
 
   # --- SSE Helpers ---

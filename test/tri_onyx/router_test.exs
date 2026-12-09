@@ -299,6 +299,79 @@ defmodule TriOnyx.RouterTest do
     end
   end
 
+  describe "cross-origin requests" do
+    # The gateway API is unauthenticated and published on host loopback
+    # (127.0.0.1:4000), so the browser's same-origin policy is the only
+    # thing keeping an arbitrary web page the operator visits from reading
+    # session logs or driving agents/approvals through it.
+
+    test "does not let an arbitrary web origin read API responses" do
+      conn =
+        conn(:get, "/agents")
+        |> put_req_header("origin", "https://attacker.example")
+        |> call_router()
+
+      acao = get_resp_header(conn, "access-control-allow-origin")
+
+      refute "*" in acao or "https://attacker.example" in acao,
+             "a foreign origin must not be granted CORS read access to the " <>
+               "unauthenticated gateway API, got access-control-allow-origin: #{inspect(acao)}"
+    end
+
+    test "refuses a CORS preflight from an arbitrary web origin" do
+      conn =
+        conn(:options, "/agents/test-agent/prompt")
+        |> put_req_header("origin", "https://attacker.example")
+        |> put_req_header("access-control-request-method", "POST")
+        |> put_req_header("access-control-request-headers", "content-type")
+        |> call_router()
+
+      assert get_resp_header(conn, "access-control-allow-origin") == [],
+             "preflight from a foreign origin must not be approved"
+    end
+
+    test "rejects state-changing simple requests from a foreign origin" do
+      # A text/plain POST is a CORS "simple request": the browser sends it
+      # without a preflight, so the server itself has to refuse it.
+      conn =
+        conn(:post, "/agents/test-agent/stop", "")
+        |> put_req_header("origin", "https://attacker.example")
+        |> put_req_header("content-type", "text/plain")
+        |> call_router()
+
+      assert conn.status == 403,
+             "cross-site POST reached the route handler (status #{conn.status}); " <>
+               "any web page could drive the unauthenticated API"
+    end
+
+    test "rejects requests from opaque (null) origins such as sandboxed pages" do
+      conn =
+        conn(:post, "/bcp/approvals/some-id/approve", "")
+        |> put_req_header("origin", "null")
+        |> call_router()
+
+      assert conn.status == 403
+    end
+
+    test "still grants the dashboard origin access (SSE from the frontend)" do
+      for origin <- ["http://localhost:8080", "http://127.0.0.1:8080"] do
+        conn =
+          conn(:get, "/health")
+          |> put_req_header("origin", origin)
+          |> call_router()
+
+        assert conn.status == 200
+        assert get_resp_header(conn, "access-control-allow-origin") == [origin]
+      end
+    end
+
+    test "requests without an Origin header (server-side clients) are unaffected" do
+      conn = conn(:post, "/agents/test-agent/stop", "") |> call_router()
+
+      assert conn.status == 404
+    end
+  end
+
   describe "catch-all" do
     test "returns 404 for unknown routes" do
       conn = conn(:get, "/unknown") |> call_router()

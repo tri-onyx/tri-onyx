@@ -23,6 +23,14 @@ if token = System.get_env("CLAUDE_CODE_OAUTH_TOKEN") do
   config :tri_onyx, claude_token: token
 end
 
+# Browser origins allowed to call the gateway API cross-origin (the
+# dashboard's SSE stream). Comma-separated; defaults to the dashboard on
+# localhost:8080 / 127.0.0.1:8080 (see TriOnyx.Router.cors/2).
+if cors_origins = System.get_env("TRI_ONYX_CORS_ORIGINS") do
+  config :tri_onyx,
+    cors_allowed_origins: cors_origins |> String.split(",", trim: true) |> Enum.map(&String.trim/1)
+end
+
 # Shared secret for connector authentication
 if connector_token = System.get_env("TRI_ONYX_CONNECTOR_TOKEN") do
   config :tri_onyx, connector_token: connector_token
