@@ -2,6 +2,8 @@
 
 The gateway exposes an HTTP API at `http://localhost:4000` for managing agents, triggers, observability, and approvals.
 
+The API has no authentication of its own, so browser cross-origin access is restricted: a request carrying an `Origin` header that is not in `TRI_ONYX_CORS_ORIGINS` (comma-separated; default `http://localhost:8080,http://127.0.0.1:8080`, the dashboard) is rejected with `403`. Clients that send no `Origin` header (curl, the dashboard's server-side proxy, connectors) are unaffected.
+
 ## Agents
 
 | Method | Path | Description |
