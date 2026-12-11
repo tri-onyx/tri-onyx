@@ -1,0 +1,8 @@
+# Security hunter ledger
+
+One line per entry, newest last. Statuses: FIXED, DOWNGRADED, NO-FINDING.
+
+- 2026-12-11 | FIXED     | repo-store  | Concurrent sessions of one agent (one per channel session_key) share its rw trees; the first to finish a turn committed the live sibling's writes with its own (lower) labels — now deferred while a sibling container is live, last session out commits at the max of all labels | lib/tri_onyx/workspace.ex, lib/tri_onyx/repo_store/sweeper.ex
+- 2026-12-11 | DOWNGRADED| repo-store  | A second concurrent session's prepare_session/1 runs sync_tree (fetch + ff/merge) on the tree a live sibling container is using, breaking the "rw trees are only synced before the container starts" invariant — needs a decision on whether same-agent sessions should share trees at all | lib/tri_onyx/repo_store.ex
+- 2026-12-11 | DOWNGRADED| repo-store  | Repo-ref namespace collisions: `repos_read: ["agents"]` (valid slug) maps {:shared,"agents"} onto trees/_ro/agents, the parent of every agent's _ro checkout; `repos_write: ["self"]` maps onto the agent's own tree/gitdir. Needs definition-write access (already admin-equivalent via agents/*), so mostly a label/floor confusion — reserve "agents"/"self" in @repo_name_pattern | lib/tri_onyx/agent_definition.ex
+- 2026-12-11 | DOWNGRADED| repo-store  | ItemFeedback.queue_vote appends to and chmods 0666 an agent-plantable symlink (feedback-pending.jsonl) as the gateway user — sharpest instance of the already-noted "gateway writes follow agent symlinks" class; needs the shared no-follow write helper | lib/tri_onyx/item_feedback.ex

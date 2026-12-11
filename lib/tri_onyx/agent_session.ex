@@ -1938,13 +1938,16 @@ defmodule TriOnyx.AgentSession do
     # diffed, changed paths are recorded in the risk manifest with the
     # session's final labels, and one commit per repo is pushed to the
     # bare repos. Reflection runs mount the same trees, so this applies
-    # to them too.
+    # to them too. `owner` identifies this session's own mount claim (the
+    # port holds it): while a sibling session's container shares the
+    # trees, the commit is deferred to whichever session ends last.
     {:ok, _results} =
       Workspace.commit_session(
         state.definition,
         state.id,
         state.taint_level,
-        state.sensitivity_level
+        state.sensitivity_level,
+        owner: state.port
       )
 
     state

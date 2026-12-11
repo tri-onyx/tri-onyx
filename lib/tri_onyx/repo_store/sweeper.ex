@@ -81,6 +81,33 @@ defmodule TriOnyx.RepoStore.Sweeper do
     ArgumentError -> []
   end
 
+  @doc """
+  Records the labels of a session that left its writes uncommitted because
+  another live container still mounts the same trees (concurrent sessions
+  of one agent). The next commit of `principal`'s trees folds them in via
+  `take_deferred/1`, so whichever session commits last labels the shared
+  tree with the max of every session that wrote to it. A no-op when the
+  custodian isn't running.
+  """
+  @spec defer_labels(GenServer.server(), String.t(), atom() | nil, atom() | nil) :: :ok
+  def defer_labels(server \\ __MODULE__, principal, taint, sensitivity)
+      when is_binary(principal) do
+    GenServer.call(server, {:defer, principal, taint, sensitivity})
+  catch
+    :exit, _ -> :ok
+  end
+
+  @doc """
+  Removes and returns the labels deferred for `principal` as
+  `{taint, sensitivity}` (either may be nil), or nil when none are pending.
+  """
+  @spec take_deferred(GenServer.server(), String.t()) :: {atom() | nil, atom() | nil} | nil
+  def take_deferred(server \\ __MODULE__, principal) when is_binary(principal) do
+    GenServer.call(server, {:take_deferred, principal})
+  catch
+    :exit, _ -> nil
+  end
+
   @doc "Runs a sweep immediately. Returns the list of swept `{principal, repo_ref}`."
   @spec sweep_now(GenServer.server()) :: [{String.t(), String.t()}]
   def sweep_now(server \\ __MODULE__) do
@@ -92,7 +119,7 @@ defmodule TriOnyx.RepoStore.Sweeper do
     interval = Keyword.get(opts, :interval_ms, @default_interval_ms)
     :ets.new(@claims_table, [:named_table, :set, :protected, read_concurrency: true])
     Process.send_after(self(), :sweep, Keyword.get(opts, :initial_delay_ms, @initial_delay_ms))
-    {:ok, %{interval_ms: interval}}
+    {:ok, %{interval_ms: interval, deferred: %{}}}
   end
 
   @impl GenServer
@@ -102,8 +129,19 @@ defmodule TriOnyx.RepoStore.Sweeper do
     {:reply, :ok, state}
   end
 
+  def handle_call({:defer, principal, taint, sensitivity}, _from, state) do
+    labels = merge_labels(Map.get(state.deferred, principal), {taint, sensitivity})
+    {:reply, :ok, put_in(state.deferred[principal], labels)}
+  end
+
+  def handle_call({:take_deferred, principal}, _from, state) do
+    {labels, deferred} = Map.pop(state.deferred, principal)
+    {:reply, labels, %{state | deferred: deferred}}
+  end
+
   def handle_call(:sweep, _from, state) do
-    {:reply, do_sweep(), state}
+    swept = do_sweep()
+    {:reply, swept, drop_swept(state, swept)}
   end
 
   @impl GenServer
@@ -114,10 +152,29 @@ defmodule TriOnyx.RepoStore.Sweeper do
 
   @impl GenServer
   def handle_info(:sweep, state) do
-    do_sweep()
+    swept = do_sweep()
     Process.send_after(self(), :sweep, state.interval_ms)
-    {:noreply, state}
+    {:noreply, drop_swept(state, swept)}
   end
+
+  # A swept tree was committed at the unlabeled floor, which dominates any
+  # labels deferred for it — they no longer describe uncommitted content.
+  defp drop_swept(state, swept) do
+    %{state | deferred: Map.drop(state.deferred, Enum.map(swept, &elem(&1, 0)))}
+  end
+
+  @doc false
+  # Element-wise max of two `{taint, sensitivity}` pairs; nil (no label, or
+  # nothing deferred) yields to the other side.
+  @spec merge_labels({atom() | nil, atom() | nil} | nil, {atom() | nil, atom() | nil}) ::
+          {atom() | nil, atom() | nil}
+  def merge_labels(nil, labels), do: labels
+
+  def merge_labels({t1, s1}, {t2, s2}), do: {max_level(t1, t2), max_level(s1, s2)}
+
+  defp max_level(nil, b), do: b
+  defp max_level(a, nil), do: a
+  defp max_level(a, b), do: TriOnyx.InformationClassifier.higher_level(a, b)
 
   # --- Private ---
 

@@ -24,6 +24,7 @@ defmodule TriOnyx.Workspace do
   require Logger
 
   alias TriOnyx.RepoStore
+  alias TriOnyx.RepoStore.Sweeper
 
   # Shared repos every installation has. `core` holds AGENTS.md +
   # personality; `definitions` holds the agent definition files the
@@ -197,13 +198,57 @@ defmodule TriOnyx.Workspace do
   in the parked commit's trailers and is picked up if the branch is
   merged.
 
-  Returns `{:ok, results}` with one `{repo_ref, result}` per rw repo.
-  """
-  @spec commit_session(TriOnyx.AgentDefinition.t(), String.t(), atom() | nil, atom() | nil) ::
-          {:ok, [{String.t(), term()}]}
-  def commit_session(definition, session_id, taint_level, sensitivity_level) do
-    %{self: self_repo, write: write} = RepoStore.grants(definition)
+  Concurrent sessions of one agent (e.g. one per chat channel) mount the
+  same rw trees, so a session's labels do not describe everything in them.
+  While another live container (any claim other than `opts[:owner]`, the
+  calling session's own container) mounts the trees, the commit is
+  deferred and this session's labels are recorded with
+  `RepoStore.Sweeper.defer_labels/4`; whichever session commits once it is
+  alone labels the tree with the max of its own and all deferred labels.
 
+  Returns `{:ok, results}` with one `{repo_ref, result}` per rw repo
+  (`{:ok, :deferred}` when the commit was deferred).
+  """
+  @spec commit_session(
+          TriOnyx.AgentDefinition.t(),
+          String.t(),
+          atom() | nil,
+          atom() | nil,
+          keyword()
+        ) :: {:ok, [{String.t(), term()}]}
+  def commit_session(definition, session_id, taint_level, sensitivity_level, opts \\ []) do
+    %{self: self_repo, write: write} = RepoStore.grants(definition)
+    name = definition.name
+
+    if RepoStore.live_peers?(name, Keyword.get(opts, :owner)) do
+      :ok = Sweeper.defer_labels(name, taint_level, sensitivity_level)
+
+      Logger.info(
+        "Workspace: deferring commit for #{name}/#{session_id} — another live session " <>
+          "of #{name} mounts the same trees"
+      )
+
+      {:ok, Enum.map([self_repo | write], &{RepoStore.ref(&1), {:ok, :deferred}})}
+    else
+      {taint_level, sensitivity_level} =
+        name
+        |> Sweeper.take_deferred()
+        |> Sweeper.merge_labels({taint_level, sensitivity_level})
+
+      {:ok, results} =
+        do_commit_session(definition, [self_repo | write], session_id, taint_level, sensitivity_level)
+
+      # A failed commit leaves the writes in the tree: keep their labels
+      # pending so the next commit cannot record them at lower levels.
+      if Enum.any?(results, &match?({_repo, {:error, _}}, &1)) do
+        :ok = Sweeper.defer_labels(name, taint_level, sensitivity_level)
+      end
+
+      {:ok, results}
+    end
+  end
+
+  defp do_commit_session(definition, repos, session_id, taint_level, sensitivity_level) do
     trailers =
       Enum.reject(
         [
@@ -214,7 +259,7 @@ defmodule TriOnyx.Workspace do
       )
 
     results =
-      Enum.map([self_repo | write], fn repo ->
+      Enum.map(repos, fn repo ->
         changed =
           RepoStore.changed_paths(definition.name, repo)
           |> Enum.reject(&temp_file?/1)
