@@ -833,6 +833,16 @@ defmodule TriOnyx.RepoStore do
   end
 
   @doc """
+  True when a running container other than `owner` (the claim holder of
+  the calling session, or nil for none) mounts `principal`'s rw trees —
+  i.e. another session of the same agent is writing to them right now.
+  """
+  @spec live_peers?(String.t(), pid() | nil) :: boolean()
+  def live_peers?(principal, owner) when is_binary(principal) do
+    Enum.any?(Sweeper.claims(), fn claim -> claim.principal == principal and claim.pid != owner end)
+  end
+
+  @doc """
   True when a running container mounts the shared read-only checkout of
   `repo_id` (i.e. its session holds a `repos_read` grant for it).
   """

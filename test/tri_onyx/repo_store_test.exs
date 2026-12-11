@@ -486,6 +486,83 @@ defmodule TriOnyx.RepoStoreTest do
       assert :error = RiskManifest.lookup("shared/knowledge/doc.md")
     end
 
+    # Concurrent sessions of one agent (e.g. two Slack channels → two
+    # session keys) mount the same rw trees. A session's labels only
+    # describe its own writes, so it must not commit a tree a sibling
+    # container is still writing to.
+    test "a session does not launder a live sibling session's writes with its own labels" do
+      RiskManifest.clear()
+      definition = definition("multi", [])
+      repo = {:agent, "multi"}
+      :ok = RepoStore.ensure_tree("multi", repo)
+      tree = RepoStore.tree_dir("multi", repo)
+
+      # A high-taint sibling session (untrusted channel) is still running
+      # and has written into the shared tree.
+      sibling = live_container!("multi")
+      File.write!(Path.join(tree, "NOTES.md"), "written by the tainted sibling\n")
+
+      # A low-taint session of the same agent finishes its turn.
+      {:ok, _} = Workspace.commit_session(definition, "low-session", :low, :low)
+
+      refute match?({:ok, %{"taint_level" => "low"}}, RiskManifest.lookup("agents/multi/NOTES.md")),
+             "a low session labeled a live sibling's write as low taint — the sibling's " <>
+               "taint never reaches the risk manifest or readers' floors"
+
+      refute bare_log(repo, "%B") =~ "low-session",
+             "a session committed a tree still mounted by a sibling container"
+
+      # The sibling finishes last: its commit carries the max of both sessions' labels.
+      stop_container(sibling)
+      {:ok, _} = Workspace.commit_session(definition, "high-session", :high, :medium)
+
+      assert {:ok, %{"taint_level" => "high", "sensitivity_level" => "medium"}} =
+               RiskManifest.lookup("agents/multi/NOTES.md")
+
+      assert bare_log(repo, "%B") =~ "Taint-Level: high"
+    end
+
+    test "the last session out commits with the max of a deferred sibling's labels" do
+      RiskManifest.clear()
+      definition = definition("multi2", [])
+      repo = {:agent, "multi2"}
+      :ok = RepoStore.ensure_tree("multi2", repo)
+      tree = RepoStore.tree_dir("multi2", repo)
+
+      high = live_container!("multi2")
+      low = live_container!("multi2")
+
+      # The high session finishes first while the low one still runs.
+      File.write!(Path.join(tree, "page.md"), "tainted\n")
+      {:ok, _} = Workspace.commit_session(definition, "high-session", :high, :low, owner: high)
+      assert RepoStore.dirty?("multi2", repo)
+      stop_container(high)
+
+      # The low session is now alone: it commits everything at the deferred max.
+      {:ok, _} = Workspace.commit_session(definition, "low-session", :low, :medium, owner: low)
+      refute RepoStore.dirty?("multi2", repo)
+
+      assert {:ok, %{"taint_level" => "high", "sensitivity_level" => "medium"}} =
+               RiskManifest.lookup("agents/multi2/page.md")
+    end
+
+    test "a session's own container claim does not defer its commit" do
+      RiskManifest.clear()
+      definition = definition("solo", [])
+      repo = {:agent, "solo"}
+      :ok = RepoStore.ensure_tree("solo", repo)
+      own = live_container!("solo")
+
+      File.write!(Path.join(RepoStore.tree_dir("solo", repo), "NOTES.md"), "mine\n")
+      {:ok, [{"agents/solo", {:ok, sha}}]} =
+        Workspace.commit_session(definition, "s1", :medium, :low, owner: own)
+
+      assert is_binary(sha)
+
+      assert {:ok, %{"taint_level" => "medium", "sensitivity_level" => "low"}} =
+               RiskManifest.lookup("agents/solo/NOTES.md")
+    end
+
     test "a failed review leaves the recorded taint intact", %{tmp: tmp} do
       RiskManifest.clear()
       :ok = RiskManifest.put("news", ["shared/broken/x.md"], :high, :low)
