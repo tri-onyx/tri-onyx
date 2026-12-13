@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import json
 import logging
 import os
 import time
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from nio import (
     AsyncClient,
@@ -151,24 +152,29 @@ class MatrixAdapter(BaseAdapter):
             # active device and are willing to share Megolm keys with us.
             await self._delete_stale_devices()
 
-        # Register event callbacks
-        self._client.add_event_callback(self._on_room_message, RoomMessageText)
-        self._client.add_event_callback(self._on_room_image, RoomMessageImage)
-        self._client.add_event_callback(self._on_room_image, RoomEncryptedImage)
+        # Register event callbacks. nio runs them inline inside sync(), so
+        # each one is wrapped by _guarded: event content is sender-chosen
+        # JSON, and an exception escaping a callback would end _sync_loop
+        # for good (silencing every room) instead of dropping one event.
+        on_event = self._client.add_event_callback
+        on_event(self._guarded(self._on_room_message), RoomMessageText)
+        on_event(self._guarded(self._on_room_image), RoomMessageImage)
+        on_event(self._guarded(self._on_room_image), RoomEncryptedImage)
         if self._transcriber is not None:
-            self._client.add_event_callback(self._on_room_audio, RoomMessageAudio)
-            self._client.add_event_callback(self._on_room_audio, RoomEncryptedAudio)
-        self._client.add_event_callback(self._on_megolm_event, MegolmEvent)
-        self._client.add_event_callback(self._on_invite, InviteMemberEvent)
-        self._client.add_event_callback(self._on_reaction_event, ReactionEvent)
-        self._client.add_event_callback(self._on_unknown_event, UnknownEvent)
+            on_event(self._guarded(self._on_room_audio), RoomMessageAudio)
+            on_event(self._guarded(self._on_room_audio), RoomEncryptedAudio)
+        on_event(self._guarded(self._on_megolm_event), MegolmEvent)
+        on_event(self._guarded(self._on_invite), InviteMemberEvent)
+        on_event(self._guarded(self._on_reaction_event), ReactionEvent)
+        on_event(self._guarded(self._on_unknown_event), UnknownEvent)
 
         # Key verification callbacks (SAS emoji verification)
-        self._client.add_to_device_callback(self._on_key_verification_request, UnknownToDeviceEvent)
-        self._client.add_to_device_callback(self._on_key_verification, KeyVerificationStart)
-        self._client.add_to_device_callback(self._on_key_verification, KeyVerificationCancel)
-        self._client.add_to_device_callback(self._on_key_verification, KeyVerificationKey)
-        self._client.add_to_device_callback(self._on_key_verification, KeyVerificationMac)
+        on_to_device = self._client.add_to_device_callback
+        on_to_device(self._guarded(self._on_key_verification_request), UnknownToDeviceEvent)
+        on_to_device(self._guarded(self._on_key_verification), KeyVerificationStart)
+        on_to_device(self._guarded(self._on_key_verification), KeyVerificationCancel)
+        on_to_device(self._guarded(self._on_key_verification), KeyVerificationKey)
+        on_to_device(self._guarded(self._on_key_verification), KeyVerificationMac)
 
         # Resolve room aliases if needed
         await self._resolve_rooms()
@@ -180,6 +186,30 @@ class MatrixAdapter(BaseAdapter):
             self._config.device_id,
         )
         self._sync_task = asyncio.create_task(self._sync_loop())
+
+    @staticmethod
+    def _guarded(
+        handler: Callable[..., Awaitable[None]],
+    ) -> Callable[..., Awaitable[None]]:
+        """Wrap an nio callback so its exceptions are logged, not raised.
+
+        nio awaits callbacks inside ``AsyncClient.sync()`` without catching
+        anything, so a handler that raises on one malformed event (e.g. a
+        room member sending ``"m.relates_to": "x"``) would propagate out of
+        ``sync()`` and end ``_sync_loop`` permanently. Cancellation is not
+        an ``Exception`` and still propagates.
+        """
+
+        @functools.wraps(handler)
+        async def wrapper(*args: Any) -> None:
+            try:
+                await handler(*args)
+            except Exception:
+                logger.exception(
+                    "Matrix %s failed on an event — event dropped", handler.__name__
+                )
+
+        return wrapper
 
     async def stop(self) -> None:
         """Stop syncing and close the Matrix client."""
