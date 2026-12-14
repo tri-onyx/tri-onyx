@@ -119,6 +119,37 @@ defmodule TriOnyx.InformationClassifierTest do
       assert %{taint: :low} = result
     end
 
+    # Grep (output_mode "content") returns file contents and Glob returns
+    # file names, so searching outside /workspace and /repos/ must taint
+    # exactly like a Read of the same path — otherwise an agent launders
+    # external content (e.g. a /github-ro mirror of a third-party repo, or
+    # /reflection-logs) into its context at :low taint.
+    test "Grep/Glob outside controlled paths taint like Read of the same path" do
+      for tool <- ["Grep", "Glob"],
+          path <- [
+            "/github-ro/someone/public-repo",
+            "/reflection-logs",
+            "/tmp",
+            "../github/owner/repo",
+            "/workspace/../etc"
+          ] do
+        read = InformationClassifier.classify_tool_result("Read", %{"file_path" => path})
+        search = InformationClassifier.classify_tool_result(tool, %{"pattern" => ".", "path" => path})
+
+        assert search.taint == read.taint,
+               "#{tool} over external path #{path} must be classified #{read.taint} taint " <>
+                 "like Read, got #{search.taint}"
+      end
+    end
+
+    test "Grep/Glob within controlled paths keep low taint" do
+      for tool <- ["Grep", "Glob"],
+          path <- ["/workspace", "/workspace/notes", "/repos/knowledge", "src", "", nil] do
+        input = if is_nil(path), do: %{"pattern" => "."}, else: %{"pattern" => ".", "path" => path}
+        assert %{taint: :low} = InformationClassifier.classify_tool_result(tool, input)
+      end
+    end
+
     test "Write result has low taint" do
       result = InformationClassifier.classify_tool_result("Write", %{"file_path" => "/workspace/out.txt"})
       assert %{taint: :low} = result
