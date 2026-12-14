@@ -26,6 +26,7 @@ defmodule TriOnyx.TaintMatrix do
   | Bash (with network)   | high   | Shell + network = can curl/wget external data|
   | Read (external path)  | high   | Reads from outside /workspace or /repos/      |
   | Read (controlled path)| low    | Reads from /workspace or /repos/             |
+  | Grep / Glob           | as Read| Searched `path` classified like a Read of it |
   | GitHub                | high   | Returns issue/PR/comment text from arbitrary GitHub users |
   | CalendarQuery          | low    | Gateway-mediated, returns structured JSON     |
   | CalendarCreate         | low    | Gateway-mediated, returns structured JSON     |
@@ -84,7 +85,13 @@ defmodule TriOnyx.TaintMatrix do
     "Speak" => :low
   }
 
-  # Taint levels for the two Read path contexts.
+  # Tools that read file content (Read) or names/matching lines (Grep,
+  # Glob) from a caller-chosen path. Each is classified by path context
+  # exactly like Read: searching an external path exposes the same
+  # untrusted content as reading it.
+  @path_tools ~w(Read Grep Glob)
+
+  # Taint levels for the two path contexts of @path_tools.
   # Context resolution (controlled vs external) is done by the caller.
   @read_taint %{
     controlled: :low,
@@ -126,7 +133,7 @@ defmodule TriOnyx.TaintMatrix do
   @doc """
   Returns the taint level for a tool result given its context.
 
-  For Read:
+  For Read, Grep and Glob (the path-reading tools):
   - `:controlled` — path inside `/workspace` or `/repos/` → `:low`
   - `:external` — any other path → `:high`
 
@@ -138,7 +145,8 @@ defmodule TriOnyx.TaintMatrix do
   `tool_taint/1` value is returned.
   """
   @spec tool_taint(String.t(), atom()) :: taint_level()
-  def tool_taint("Read", context) when context in [:controlled, :external] do
+  def tool_taint(tool_name, context)
+      when tool_name in @path_tools and context in [:controlled, :external] do
     Map.fetch!(@read_taint, context)
   end
 

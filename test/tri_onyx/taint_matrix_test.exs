@@ -59,6 +59,13 @@ defmodule TriOnyx.TaintMatrixTest do
     test "other tools ignore Read context" do
       assert :high = TaintMatrix.tool_taint("WebFetch", :controlled)
     end
+
+    test "Grep and Glob share Read's path contexts" do
+      for tool <- ["Grep", "Glob"] do
+        assert :low = TaintMatrix.tool_taint(tool, :controlled)
+        assert :high = TaintMatrix.tool_taint(tool, :external)
+      end
+    end
   end
 
   describe "tool_taint/2 (Bash network contexts)" do

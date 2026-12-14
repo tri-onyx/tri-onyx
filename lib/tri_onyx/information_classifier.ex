@@ -279,6 +279,19 @@ defmodule TriOnyx.InformationClassifier do
     TaintMatrix.tool_taint("Read", context)
   end
 
+  # Grep and Glob search a caller-chosen `path` (default: the cwd,
+  # /workspace). Grep returns matching file content and Glob file names,
+  # so an external path taints exactly like a Read of it.
+  defp classify_tool_taint(tool_name, input) when tool_name in ["Grep", "Glob"] do
+    context =
+      case Map.get(input, "path") do
+        path when path in [nil, ""] -> :controlled
+        path -> if controlled_path?(path), do: :controlled, else: :external
+      end
+
+    TaintMatrix.tool_taint(tool_name, context)
+  end
+
   defp classify_tool_taint(tool_name, _input) do
     TaintMatrix.tool_taint(tool_name)
   end
