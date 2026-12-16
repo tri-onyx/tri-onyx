@@ -1,0 +1,9 @@
+# Security hunter ledger
+
+One line per entry, newest last. Statuses: FIXED (fixed in the PR that added the line), DOWNGRADED (real concern, not fixed here — needs a human or a later run), NO-FINDING (area swept, nothing cleared the bar).
+
+- 2026-12-16 | FIXED     | gateway-http | Deny gh options that read/write gateway-host files (`--body-file`/`-F`, `--recover`, `--notes-file`, download `-D`/`-O`, `gh api --input` / `-F k=@file`) so the GitHub tool can't exfiltrate secrets or other agents' repos | lib/tri_onyx/github/command_policy.ex
+- 2026-12-16 | DOWNGRADED| gateway-http | `classify_gh_api` misreads pflag spellings: `-XPUT`/`-XDELETE` (attached short value) and repeated `-X GET -X POST` (last wins) classify as GET → :allow, and attached `-fk=v` isn't seen as a body flag; lets an agent merge PRs / delete refs / write contents with no approval. Separate fix, provable as a unit test | lib/tri_onyx/github/command_policy.ex
+- 2026-12-16 | DOWNGRADED| gateway-http | Approval-gated `gh release upload/create <tag> <path>` and `gh gist create <path>` take gateway-host paths as positionals; an approver sees the path but not that it resolves on the gateway (or through an agent-planted symlink) | lib/tri_onyx/github/command_policy.ex
+- 2026-12-16 | DOWNGRADED| gateway-http | Webhook `cidr_match?` sizes the mask from the *source* address family, so an IPv4 CIDR matches IPv6 sources with leading zero bits (`::ffff:a.b.c.d`, `64:ff9b::/96` for short masks); only reachable on a dual-stack listener or via spoofed CF-Connecting-IP/XFF (see #46) | lib/tri_onyx/webhook_receiver.ex
+- 2026-12-16 | DOWNGRADED| sandbox-exec | Agents with `docker_socket: true` are attached to the compose network (`trionyx_default`) where `gateway:4000` — whose management API (`/bcp/approvals/:id/approve`, `/agents/:name/prompt`, …) has no auth — is reachable; with `network: outbound` nothing blocks it. Needs gateway API auth or a separate proxy network | lib/tri_onyx/sandbox.ex
