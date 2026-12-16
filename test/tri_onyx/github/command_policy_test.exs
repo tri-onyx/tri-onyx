@@ -113,7 +113,13 @@ defmodule TriOnyx.GitHub.CommandPolicyTest do
     test "body flags without explicit method imply POST and require approval" do
       assert {:approval, _} = CommandPolicy.classify("gh", ["api", "repos/o/r/issues", "-f", "title=x"])
       assert {:approval, _} = CommandPolicy.classify("gh", ["api", "repos/o/r/labels", "--field", "name=bug"])
-      assert {:approval, _} = CommandPolicy.classify("gh", ["api", "repos/o/r/issues", "--input", "body.json"])
+      assert {:approval, _} = CommandPolicy.classify("gh", ["api", "repos/o/r/issues", "--raw-field", "body=x"])
+    end
+
+    test "--input is denied outright: the file is read on the gateway host" do
+      # Even a clone-relative name is resolved by the gateway and may be an
+      # agent-planted symlink, so an approver cannot vouch for its content.
+      assert {:deny, _} = CommandPolicy.classify("gh", ["api", "repos/o/r/issues", "--input", "body.json"])
     end
 
     test "explicit mutating methods require approval" do
@@ -121,6 +127,68 @@ defmodule TriOnyx.GitHub.CommandPolicyTest do
       assert {:approval, _} = CommandPolicy.classify("gh", ["api", "-X", "DELETE", "repos/o/r"])
       assert {:approval, _} = CommandPolicy.classify("gh", ["api", "--method", "PATCH", "repos/o/r"])
       assert {:approval, _} = CommandPolicy.classify("gh", ["api", "--method=put", "repos/o/r/contents/f"])
+    end
+  end
+
+  describe "gh local file options" do
+    # gh runs on the gateway with cwd in the host-side clone, so a path
+    # option is resolved on the gateway's filesystem — outside the agent's
+    # mount set (other agents' repos, the gateway's secrets).
+    test "body-file spellings on pre-approved working-loop commands are denied" do
+      for args <- [
+            ["issue", "create", "--title", "x", "--body-file", "/app/secrets/token"],
+            ["issue", "create", "--title", "x", "--body-file=../../../../secrets/token"],
+            ["issue", "comment", "1", "-F", "/app/workspace/trees/other-agent/notes.md"],
+            ["pr", "comment", "1", "-F/etc/passwd"],
+            ["pr", "review", "1", "--comment", "-wF", "/etc/passwd"],
+            ["pr", "create", "--title", "x", "--recover", "/etc/passwd"],
+            ["issue", "edit", "1", "--body-file", "/etc/passwd"]
+          ] do
+        assert {:deny, reason} = CommandPolicy.classify("gh", args),
+               "gh #{Enum.join(args, " ")} must be denied: gh would read a gateway-host " <>
+                 "file and post it where the agent can read it back"
+
+        assert reason =~ "gateway host"
+      end
+    end
+
+    test "download destinations outside the clone are denied" do
+      for args <- [
+            ["run", "download", "123", "--dir", "/app/lib/tri_onyx"],
+            ["run", "download", "123", "-D", "/app/workspace/trees/other-agent"],
+            ["release", "download", "v1", "--output=/app/config/runtime.exs"],
+            ["release", "download", "v1", "-O", "/app/config/runtime.exs"]
+          ] do
+        assert {:deny, _} = CommandPolicy.classify("gh", args),
+               "gh #{Enum.join(args, " ")} must be denied: it writes to an arbitrary gateway-host path"
+      end
+    end
+
+    test "gh api file inputs are denied even with an explicit GET" do
+      assert {:deny, _} =
+               CommandPolicy.classify("gh", ["api", "-X", "GET", "repos/o/r", "--input", "/etc/passwd"])
+
+      assert {:deny, _} =
+               CommandPolicy.classify("gh", ["api", "-X", "GET", "search/issues", "-F", "q=@/etc/passwd"])
+
+      assert {:deny, _} =
+               CommandPolicy.classify("gh", ["api", "repos/o/r/issues", "--field=body=@/etc/passwd"])
+
+      assert {:deny, _} = CommandPolicy.classify("gh", ["api", "repos/o/r/issues", "-iFbody=@x"])
+    end
+
+    test "inline equivalents keep their existing verdicts" do
+      assert :allow = CommandPolicy.classify("gh", ["issue", "create", "--title", "x", "--body", "y"])
+      assert :allow = CommandPolicy.classify("gh", ["pr", "comment", "1", "-b", "looks good"])
+      assert :allow = CommandPolicy.classify("gh", ["run", "download", "123", "-n", "artifact"])
+      assert :allow = CommandPolicy.classify("gh", ["release", "download", "v1", "-p", "*.zip"])
+      assert :allow = CommandPolicy.classify("gh", ["release", "list", "-O", "asc"])
+
+      assert :allow =
+               CommandPolicy.classify("gh", ["api", "-X", "GET", "search/issues", "-F", "per_page=100"])
+
+      assert {:approval, _} =
+               CommandPolicy.classify("gh", ["api", "repos/o/r/issues", "-F", "title=x"])
     end
   end
 

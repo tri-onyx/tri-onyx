@@ -15,6 +15,10 @@ defmodule TriOnyx.GitHub.CommandPolicy do
   - Unknown or unclassifiable invocations fall back to `{:approval, _}`,
     never `:allow`. `gh api` in particular is a general API escape hatch,
     so anything not recognizably read-only requires a human in the loop.
+  - gh options that name a local file (`--body-file`/`-F`, `--recover`,
+    `--notes-file`, download `--dir`/`--output`, `gh api --input` and
+    `-F key=@file`) are denied for every gh verb: gh runs on the gateway,
+    so the path would be resolved outside the agent's mount set.
   - Pushes that target a protected branch are denied — the sanctioned
     path to the default branch is a pull request. GitHub-side branch
     protection (plus a fine-grained token without bypass permission)
@@ -118,9 +122,22 @@ defmodule TriOnyx.GitHub.CommandPolicy do
 
   defp classify_gh([]), do: {:deny, "empty gh command"}
 
-  defp classify_gh(["api" | rest]), do: classify_gh_api(rest)
+  defp classify_gh(args) do
+    case gh_local_file_arg(args) do
+      nil ->
+        classify_gh_command(args)
 
-  defp classify_gh([group | rest]) do
+      arg ->
+        {:deny,
+         "gh option #{arg} is not allowed — it makes gh read or write a file " <>
+           "on the gateway host, outside this agent's mounts. Pass the text " <>
+           "inline instead (e.g. --body \"...\")."}
+    end
+  end
+
+  defp classify_gh_command(["api" | rest]), do: classify_gh_api(rest)
+
+  defp classify_gh_command([group | rest]) do
     sub = Enum.find(rest, &(not flag?(&1)))
 
     cond do
@@ -172,6 +189,63 @@ defmodule TriOnyx.GitHub.CommandPolicy do
     arg in @api_body_flags or
       Enum.any?(@api_body_flags, &String.starts_with?(arg, &1 <> "="))
   end
+
+  # gh runs on the gateway with cwd in the host-side clone, so any option
+  # that names a local file is resolved against the gateway's filesystem —
+  # absolute and `../` paths reach other agents' repos and the gateway's
+  # own secrets. Path confinement would be racy (the agent can plant
+  # symlinks in its bind-mounted clone), so these options are denied
+  # outright; every one has an inline alternative (`--body`, `-f`, or
+  # downloading into the clone's cwd).
+  #
+  # `gh api`: `--input <file>` sends a file as the body, and a typed field
+  # whose value starts with `@` (`-F key=@file`) inlines a file.
+  defp gh_local_file_arg(["api" | rest]) do
+    rest
+    |> Enum.chunk_every(2, 1, [nil])
+    |> Enum.find_value(fn [arg, next] ->
+      cond do
+        long_flag?(arg, "--input") -> arg
+        file_field?(api_field_value(arg, next)) -> arg
+        true -> nil
+      end
+    end)
+  end
+
+  # Everything else: `-F`/`--body-file` (issue/pr create, comment, edit,
+  # review), `--notes-file` (release create), `--recover` (issue/pr
+  # create), and the download destinations `-D/--dir`, `-O/--output`
+  # (run/release download). Short options are matched anywhere in a pflag
+  # cluster (`-wF path`, `-F/etc/x`); `-O` means `--order` on
+  # `release list`, so the download letters only apply to `download`.
+  defp gh_local_file_arg(args) do
+    download? = "download" in args
+    longs = ~w(--body-file --notes-file --recover) ++ if(download?, do: ~w(--dir --output), else: [])
+    shorts = if download?, do: ~r/\A-[A-Za-z]*[FDO]/, else: ~r/\A-[A-Za-z]*F/
+
+    Enum.find(args, fn arg ->
+      Enum.any?(longs, &long_flag?(arg, &1)) or Regex.match?(shorts, arg)
+    end)
+  end
+
+  defp long_flag?(arg, flag), do: arg == flag or String.starts_with?(arg, flag <> "=")
+
+  # The value of a `gh api` typed field (`-F`/`--field`), in any spelling:
+  # separate (`-F k=v`, `--field k=v`), attached (`-Fk=v`, `--field=k=v`)
+  # or after boolean shorts in a cluster (`-iF k=v`).
+  defp api_field_value("--field", next), do: next
+  defp api_field_value("--field=" <> value, _next), do: value
+
+  defp api_field_value(arg, next) do
+    case Regex.run(~r/\A-[A-Za-z]*F(.*)\z/s, arg) do
+      [_, ""] -> next
+      [_, value] -> value
+      nil -> nil
+    end
+  end
+
+  defp file_field?(value) when is_binary(value), do: Regex.match?(~r/\A[^=]*=@/, value)
+  defp file_field?(_value), do: false
 
   defp matches?(table, group, sub) do
     case Map.get(table, group) do
