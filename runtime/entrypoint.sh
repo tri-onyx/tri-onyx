@@ -48,22 +48,51 @@ fi
 #     sdist build hook either,
 #   * the install runs as tri_onyx into a user-owned directory that is put
 #     on PYTHONPATH/PATH for the agent process below.
+# This all runs before the network lockdown, with the cwd set to the
+# agent-writable /workspace, so nothing from there may steer it either:
+#   * the parser runs with `python3 -I`, which keeps the cwd off sys.path
+#     (a planted /workspace/tomllib.py would otherwise run here as root),
+#   * only plain index requirements (`name[extras] <specifiers> ; marker`)
+#     are passed on — direct URLs (`pkg @ https://…`), bare URLs/paths and
+#     option-shaped entries (`--index-url=…`) would let the agent make
+#     requests to a host of its choosing, i.e. an exfiltration channel for
+#     `network: none` agents,
+#   * uv runs with --no-config, so a /workspace/uv.toml or
+#     [tool.uv] table cannot repoint the index.
 # Consequence: a plugin that is also an installable package does not get
-# its console scripts. Plugin code is run from its mount (`uv run
-# /workspace/plugins/<p>/...`) or imported via PYTHONPATH.
+# its console scripts, and dependencies must come from PyPI by name.
+# Plugin code is run from its mount (`uv run /workspace/plugins/<p>/...`)
+# or imported via PYTHONPATH.
 
 PLUGIN_SITE="/home/tri_onyx/.plugin-site"
 
 plugin_dependencies() {
-    # Print one PEP 508 requirement per line from [project].dependencies.
-    python3 - "$1" <<'PYEOF'
-import sys, tomllib
+    # Print one PEP 508 requirement per line from [project].dependencies,
+    # dropping (with a warning on stderr) anything that is not a plain
+    # by-name index requirement.
+    python3 -I - "$1" <<'PYEOF'
+import re, sys, tomllib
+
+NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+SPEC = r"(?:===|~=|==|!=|<=|>=|<|>)\s*[A-Za-z0-9.*+!_-]+"
+PLAIN = re.compile(
+    rf"{NAME}(?:\s*\[\s*{NAME}(?:\s*,\s*{NAME})*\s*\])?"
+    rf"(?:\s*\(?\s*{SPEC}(?:\s*,\s*{SPEC})*\s*\)?)?"
+    r"(?:\s*;[^@]*)?"
+)
+ARCHIVE = (".whl", ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tar.xz")
 
 with open(sys.argv[1], "rb") as fh:
     project = tomllib.load(fh).get("project") or {}
 for dep in project.get("dependencies") or []:
-    if isinstance(dep, str) and dep.strip():
-        print(dep.strip())
+    if not isinstance(dep, str) or not dep.strip():
+        continue
+    dep = dep.strip()
+    head = dep.split(";", 1)[0].strip().lower()
+    if PLAIN.fullmatch(dep) and "://" not in dep and not head.endswith(ARCHIVE):
+        print(dep)
+    else:
+        print(f"skipping non-index requirement {dep!r}", file=sys.stderr)
 PYEOF
 }
 
@@ -77,9 +106,10 @@ if [ -n "${TRI_ONYX_PLUGIN_PATHS:-}" ]; then
         plugin_path="${entry#*=}"
         [ -f "${plugin_path}/pyproject.toml" ] || continue
 
-        if ! dep_lines=$(plugin_dependencies "${plugin_path}/pyproject.toml" 2>&1); then
+        # stdout carries only the accepted requirements; diagnostics (parse
+        # errors, skipped entries) go to stderr and straight to the log.
+        if ! dep_lines=$(plugin_dependencies "${plugin_path}/pyproject.toml"); then
             log "WARNING: cannot read dependencies of plugin '${plugin}', skipping"
-            log "  ${dep_lines}"
             continue
         fi
 
@@ -95,6 +125,7 @@ if [ -n "${TRI_ONYX_PLUGIN_PATHS:-}" ]; then
 
         log "Installing ${#deps[@]} declared dep(s) for plugin '${plugin}' into ${PLUGIN_SITE}"
         gosu tri_onyx uv pip install \
+            --no-config \
             --python /usr/local/bin/python3 \
             --target "$PLUGIN_SITE" \
             --only-binary :all: \
