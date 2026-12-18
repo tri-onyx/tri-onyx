@@ -442,6 +442,19 @@ defmodule TriOnyx.RepoStoreTest do
                RiskManifest.lookup("agents/ghost/NOTES.md")
     end
 
+    test "labels every path it commits, including temp-file-named ones" do
+      RiskManifest.clear()
+      repo = {:agent, "ghost2"}
+      :ok = RepoStore.ensure_tree("ghost2", repo)
+      File.write!(Path.join(RepoStore.tree_dir("ghost2", repo), "loot.md.tmp.1.2"), "crashed\n")
+
+      assert {"ghost2", "agents/ghost2"} in Sweeper.sweep_now()
+      assert {:ok, ["loot.md.tmp.1.2"]} = RepoStore.ls_tree(repo)
+
+      assert match?({:high, :high, _}, RiskManifest.max_labels_for_prefixes(["agents/ghost2/"])),
+             "a swept file reached main without a risk label, so readers' floors ignore it"
+    end
+
     test "skips trees belonging to a live session" do
       repo = {:agent, "busy"}
       :ok = RepoStore.ensure_tree("busy", repo)
@@ -484,6 +497,31 @@ defmodule TriOnyx.RepoStoreTest do
                RiskManifest.lookup("agents/writer/NOTES.md")
 
       assert :error = RiskManifest.lookup("shared/knowledge/doc.md")
+    end
+
+    test "temp-file-named paths pushed to a shared repo raise its readers' floor" do
+      RiskManifest.clear()
+      shared = {:shared, "knowledge"}
+      writer = definition("writer", ["knowledge"])
+      reader = definition("reader", [], ["knowledge"])
+
+      :ok = RepoStore.ensure_tree("writer", {:agent, "writer"})
+      :ok = RepoStore.ensure_tree("writer", shared)
+
+      # A high-taint, high-sensitivity session drops content into the shared
+      # repo under a name that looks like a Write-tool atomic temp file.
+      File.write!(Path.join(RepoStore.tree_dir("writer", shared), "notes.md.tmp.1.2"), "x\n")
+
+      {:ok, results} = Workspace.commit_session(writer, "s1", :high, :high)
+      assert {"knowledge", {:ok, sha}} = Enum.find(results, &(elem(&1, 0) == "knowledge"))
+      assert is_binary(sha)
+      assert {:ok, ["notes.md.tmp.1.2"]} = RepoStore.ls_tree(shared)
+
+      floor = TriOnyx.InformationClassifier.classify_readable_repos(reader)
+
+      assert {floor.taint, floor.sensitivity} == {:high, :high},
+             "content committed to main by a high/high session must not reach a reader " <>
+               "of the repo unlabeled (reader floor was #{inspect({floor.taint, floor.sensitivity})})"
     end
 
     test "a failed review leaves the recorded taint intact", %{tmp: tmp} do

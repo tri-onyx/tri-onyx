@@ -215,9 +215,11 @@ defmodule TriOnyx.Workspace do
 
     results =
       Enum.map([self_repo | write], fn repo ->
-        changed =
-          RepoStore.changed_paths(definition.name, repo)
-          |> Enum.reject(&temp_file?/1)
+        # Label every path the commit can carry. `commit_and_push` stages
+        # with `git add -A`, so filtering anything here (e.g. Write-tool
+        # temp-file names) would let it reach main with no manifest entry
+        # and stay invisible to readers' taint/sensitivity floors.
+        changed = RepoStore.changed_paths(definition.name, repo)
 
         result =
           if changed == [] and not RepoStore.dirty?(definition.name, repo) do
