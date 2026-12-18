@@ -139,10 +139,9 @@ defmodule TriOnyx.RepoStore.Sweeper do
     author = if principal == :gw, do: "gateway", else: principal
     {taint, sensitivity} = Workspace.unlabeled_levels()
 
-    changed =
-      principal
-      |> RepoStore.changed_paths(repo_id)
-      |> Enum.reject(&Workspace.temp_file?/1)
+    # Every path `git add -A` commits must be labeled (see
+    # `Workspace.commit_session/4`), temp-file-named ones included.
+    changed = RepoStore.changed_paths(principal, repo_id)
 
     result =
       RepoStore.commit_and_push(principal, repo_id,
