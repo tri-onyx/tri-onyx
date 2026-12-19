@@ -19,7 +19,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from starlette.applications import Starlette
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 
@@ -134,6 +134,12 @@ TXN_COOKIE = "mcp_txn"
 
 #: More than enough for a txn id + password form.
 _MAX_LOGIN_BODY_BYTES = 4096
+
+#: Ceiling on an unauthenticated DCR body. claude.ai's registration is a few
+#: hundred bytes; the record is persisted verbatim and the whole store is
+#: rewritten on every token write, so the client-count cap only bounds the
+#: store if each record is bounded too.
+_MAX_REGISTER_BODY_BYTES = 16 * 1024
 
 _SECURITY_HEADERS = {
     "Cache-Control": "no-store",
@@ -564,7 +570,9 @@ class RegisterRateLimitMiddleware:
     tightened, could push out the operator's own pending registration. The
     counting is the login limiter's — every attempt, successful or not, spends
     one — so ``max_registrations_per_ip`` attempts are allowed per
-    ``lockout_seconds`` window and the rest get a 429.
+    ``lockout_seconds`` window and the rest get a 429. Bodies over
+    ``_MAX_REGISTER_BODY_BYTES`` get a 413 without reaching the SDK, so the
+    client-count cap also bounds the store's size.
     """
 
     def __init__(
@@ -606,7 +614,52 @@ class RegisterRateLimitMiddleware:
             await response(scope, receive, send)
             return
         self.limiter.record_failure(ip)
-        await self.app(scope, receive, send)
+
+        # Buffer the body (bounded) before the SDK sees it: the SDK reads it
+        # unbounded and stores every metadata field. Content-Length is checked
+        # first, then the bytes actually received, so a chunked body without a
+        # declared length is held to the same limit.
+        declared = Headers(scope=scope).get("content-length")
+        if declared is not None and (
+            not declared.isdigit() or int(declared) > _MAX_REGISTER_BODY_BYTES
+        ):
+            await self._too_large(ip, scope, receive, send)
+            return
+        body = bytearray()
+        while True:
+            message = await receive()
+            if message["type"] == "http.disconnect":
+                return
+            body.extend(message.get("body", b""))
+            if len(body) > _MAX_REGISTER_BODY_BYTES:
+                await self._too_large(ip, scope, receive, send)
+                return
+            if not message.get("more_body", False):
+                break
+
+        replayed = False
+
+        async def replay() -> Any:
+            nonlocal replayed
+            if not replayed:
+                replayed = True
+                return {"type": "http.request", "body": bytes(body), "more_body": False}
+            return await receive()
+
+        await self.app(scope, replay, send)
+
+    @staticmethod
+    async def _too_large(ip: str, scope: Any, receive: Any, send: Any) -> None:
+        logger.warning("Refused oversized client registration from %s", ip)
+        response = JSONResponse(
+            {
+                "error": "invalid_client_metadata",
+                "error_description": "registration request too large",
+            },
+            status_code=413,
+            headers={"Cache-Control": "no-store"},
+        )
+        await response(scope, receive, send)
 
 
 class TxnCookieMiddleware:
