@@ -175,6 +175,9 @@ effect on the store is bounded:
   `invalid_client_metadata` instead of evicting anything.
 - **TTL:** tokenless registrations older than `client_ttl_seconds` (default 30
   days) are pruned.
+- **Body size:** a `/register` body over 16 KiB (declared or streamed) is
+  refused with 413 before the SDK parses it, so the client cap bounds the
+  store's size too, not only its entry count.
 
 Parked `/authorize` transactions are capped too (64, oldest evicted first), so
 `/authorize` cannot be used to grow memory either.

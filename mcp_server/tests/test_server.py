@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -241,6 +242,52 @@ def test_registration_rejects_a_foreign_redirect_uri(client):
 def test_registration_requires_json(client):
     response = client.post("/register", data={"redirect_uris": CLAUDE_REDIRECT})
     assert response.status_code == 400
+
+
+def _oversized_registration() -> bytes:
+    """A valid DCR body (allowlisted redirect) padded far past any real one."""
+    return json.dumps(
+        {
+            "client_name": "x" * (1024 * 1024),
+            "redirect_uris": [CLAUDE_REDIRECT],
+            "token_endpoint_auth_method": "none",
+        }
+    ).encode()
+
+
+def test_oversized_registration_body_is_not_persisted(client, wired):
+    """/register is unauthenticated and its record is persisted verbatim and
+    rewritten on every token write, so the store bound must cover bytes, not
+    just the number of clients."""
+    _config, provider, _mcp, _app = wired
+    response = client.post(
+        "/register",
+        content=_oversized_registration(),
+        headers={"content-type": "application/json"},
+    )
+    assert response.status_code == 413, (
+        "an unauthenticated 1 MiB registration must be refused, got "
+        f"{response.status_code}"
+    )
+    assert provider._store.client_count() == 0, (
+        "an oversized registration must not reach the persistent client store"
+    )
+
+
+def test_oversized_chunked_registration_body_is_not_persisted(client, wired):
+    """Same bound when the body is streamed without a Content-Length."""
+    _config, provider, _mcp, _app = wired
+    body = _oversized_registration()
+
+    def chunks():
+        for i in range(0, len(body), 4096):
+            yield body[i : i + 4096]
+
+    response = client.post(
+        "/register", content=chunks(), headers={"content-type": "application/json"}
+    )
+    assert response.status_code == 413
+    assert provider._store.client_count() == 0
 
 
 # ---------------------------------------------------------------------------
