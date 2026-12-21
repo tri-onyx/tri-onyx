@@ -152,6 +152,7 @@ defmodule TriOnyx.ItemFeedback do
       entries
       |> Enum.sort()
       |> Enum.map(&Path.join(abs_dir, &1))
+      |> Enum.filter(&regular_file?/1)
       |> Enum.find(fn path ->
         case File.read(path) do
           {:ok, content} -> String.contains?(content, url)
@@ -362,10 +363,37 @@ defmodule TriOnyx.ItemFeedback do
     base = Path.expand(base)
     abs = Path.join(base, rel) |> Path.expand()
 
-    if String.starts_with?(abs, base <> "/") do
-      {:ok, abs}
-    else
-      {:error, :outside_tree}
+    cond do
+      not String.starts_with?(abs, base <> "/") -> {:error, :outside_tree}
+      symlink_below?(base, abs) -> {:error, :symlink}
+      true -> {:ok, abs}
     end
+  end
+
+  # Agents own their trees (and writers own shared repo content), so any
+  # component below `base` may be a symlink they planted. The gateway
+  # resolves paths on the host, so following one would escape the
+  # lexical confinement above and reach files outside the mount set.
+  # Components that don't exist yet (a copy_to dir about to be created)
+  # are fine.
+  defp symlink_below?(base, abs) do
+    abs
+    |> Path.relative_to(base)
+    |> Path.split()
+    |> Enum.reduce_while(base, fn part, dir ->
+      path = Path.join(dir, part)
+
+      case File.lstat(path) do
+        {:ok, %File.Stat{type: :symlink}} -> {:halt, :symlink}
+        _ -> {:cont, path}
+      end
+    end)
+    |> Kernel.==(:symlink)
+  end
+
+  # Only plain files are candidates: a symlink entry would be followed by
+  # File.read/File.cp to wherever the agent pointed it.
+  defp regular_file?(path) do
+    match?({:ok, %File.Stat{type: :regular}}, File.lstat(path))
   end
 end
