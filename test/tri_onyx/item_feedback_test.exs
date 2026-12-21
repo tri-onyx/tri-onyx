@@ -188,6 +188,63 @@ defmodule TriOnyx.ItemFeedbackTest do
     end
   end
 
+  describe "agent-planted symlinks" do
+    # The agent owns its tree and can create symlinks in it (e.g. `ln -s`
+    # from Bash). The gateway resolves those on the host, so following one
+    # reads a file outside the agent's mount set: here, another agent's
+    # private repo.
+    setup %{workspace: workspace} do
+      :ok = RepoStore.ensure_tree("vault", {:agent, "vault"})
+      vault = RepoStore.tree_dir("vault", {:agent, "vault"})
+      secret = Path.join(vault, "private.md")
+      File.write!(secret, "VAULT-PRIVATE-CONTENT\n\nSource: #{@url}\n")
+      %{secret: Path.expand(secret), workspace: workspace}
+    end
+
+    test "a symlinked file in content_dir is not read or copied", %{tree: tree, secret: secret} do
+      File.ln_s!(secret, Path.join(tree, "plugins/newsagg/saved/0-planted.md"))
+      defn = definition(%{upvote: upvote_config()})
+
+      assert {:handled, [frame]} = ItemFeedback.handle_vote(defn, ctx("up"))
+
+      refute Jason.decode!(frame)["content"] =~ "VAULT-PRIVATE-CONTENT",
+             "upvote posted another agent's file to chat through a symlink in the agent's tree"
+
+      copied =
+        Path.join(
+          RepoStore.tree_dir(:gw, {:shared, "knowledge"}),
+          "obsidian/shared/sources/articles/0-planted.md"
+        )
+
+      refute File.exists?(copied),
+             "upvote copied another agent's file into a shared repo through a symlink"
+    end
+
+    test "a symlinked content_dir is not followed", %{tree: tree, secret: secret} do
+      saved = Path.join(tree, "plugins/newsagg/saved")
+      File.rm_rf!(saved)
+      File.ln_s!(Path.dirname(secret), saved)
+      defn = definition(%{upvote: upvote_config()})
+
+      assert {:handled, [frame]} = ItemFeedback.handle_vote(defn, ctx("up"))
+
+      refute Jason.decode!(frame)["content"] =~ "VAULT-PRIVATE-CONTENT",
+             "upvote listed and read a directory outside the agent tree through a symlinked content_dir"
+    end
+
+    test "a regular saved file next to a planted symlink is still found", %{tree: tree, secret: secret} do
+      File.ln_s!(secret, Path.join(tree, "plugins/newsagg/saved/0-planted.md"))
+      write_saved_article(tree)
+      defn = definition(%{upvote: upvote_config()})
+
+      assert {:handled, [frame]} = ItemFeedback.handle_vote(defn, ctx("up"))
+      content = Jason.decode!(frame)["content"]
+      assert content =~ "Body text."
+      refute content =~ "VAULT-PRIVATE-CONTENT"
+      assert File.exists?(copied_article_path())
+    end
+  end
+
   describe "provenance of shared-repo copies" do
     setup do
       RiskManifest.clear()

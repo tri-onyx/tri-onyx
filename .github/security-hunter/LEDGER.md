@@ -1,0 +1,6 @@
+# Security hunter ledger
+
+- 2026-12-21 | FIXED     | repo-store  | Stop ItemFeedback upvotes following agent-planted symlinks to files outside the mount set | lib/tri_onyx/item_feedback.ex
+- 2026-12-21 | DOWNGRADED| repo-store  | ItemFeedback copy into the agent's own tree (`File.cp` to `<copy_to>/<basename>`) still writes through a symlink planted at the destination file name. Same class as the known "gateway writes follow agent symlinks" items (queue_vote, email/calendar state) and needs a shared no-follow write helper | lib/tri_onyx/item_feedback.ex
+- 2026-12-21 | DOWNGRADED| risk-model  | `bcp_response` handler pops the pending query by id without checking `query.to == responding agent`, so any session can answer a query addressed to another reader if it learns the id. Ids are runtime uuid4 hex, so there is no known leak and it can't be exploited today. A one-line binding check is worth adding | lib/tri_onyx/agent_session.ex
+- 2026-12-21 | NO-FINDING| risk-model  | Reviewed sanitizer, taint/sensitivity matrices, information_classifier, risk_scorer, risk_manifest (rebuild/quotePath/prefix floor), session init risk ceiling + kill path, BCP validator. Networked-Bash taint, Read/Grep/Glob path classification, inter-agent/trigger taint, BCP single-token cap and rate-limiter races are already covered by open PRs |
