@@ -124,6 +124,73 @@ defmodule TriOnyx.GitHub.CommandPolicyTest do
     end
   end
 
+  describe "gh argv is read the way gh reads it" do
+    # Each argv here was checked against the real gh binary: the policy must
+    # not clear a call as read-only when gh would send a mutating request.
+    test "gh api mutations cannot hide behind alternative flag spellings" do
+      for args <- [
+            # attached short value, alone, with `=`, and after a boolean short
+            ["-XPUT", "repos/o/r/pulls/1/merge"],
+            ["-X=PUT", "repos/o/r/pulls/1/merge"],
+            ["-iXPUT", "repos/o/r/pulls/1/merge"],
+            # last occurrence wins
+            ["-X", "GET", "-X", "PUT", "repos/o/r/pulls/1/merge"],
+            ["--method=GET", "--method=PUT", "repos/o/r/pulls/1/merge"],
+            ["-X", "GET", "--method=PUT", "repos/o/r/pulls/1/merge"],
+            # a flag-shaped value is a value: this is a body field, so POST
+            ["repos/o/r/issues", "-f", "--method=GET"],
+            ["repos/o/r/issues", "-q", "-X", "-f", "title=x"],
+            # attached body field
+            ["repos/o/r/issues", "-ftitle=x"],
+            ["repos/o/r/issues", "-iFtitle=x"]
+          ] do
+        verdict = CommandPolicy.classify("gh", ["api" | args])
+
+        assert match?({:approval, _}, verdict),
+               "gh api #{Enum.join(args, " ")} mutates state and must need approval, got: #{inspect(verdict)}"
+      end
+    end
+
+    test "a flag value cannot pose as the subcommand" do
+      for args <- [
+            ["pr", "-R", "view", "merge", "1", "--merge", "-R", "o/r"],
+            ["pr", "--repo", "view", "merge", "1", "--merge", "-R", "o/r"],
+            ["release", "-R", "list", "delete", "v1", "-y", "-R", "o/r"]
+          ] do
+        verdict = CommandPolicy.classify("gh", args)
+
+        assert match?({:approval, _}, verdict),
+               "gh #{Enum.join(args, " ")} must need approval, got: #{inspect(verdict)}"
+      end
+    end
+
+    test "read-only groups stay allowed with leading flags" do
+      assert :allow = CommandPolicy.classify("gh", ["status", "--org", "o"])
+      assert :allow = CommandPolicy.classify("gh", ["search", "--help"])
+    end
+
+    test "flags the policy does not know require approval" do
+      assert {:approval, _} = CommandPolicy.classify("gh", ["api", "repos/o/r", "--new-flag"])
+      assert {:approval, _} = CommandPolicy.classify("gh", ["api", "repos/o/r", "-X"])
+    end
+
+    test "read-only gh api calls stay allowed in every spelling" do
+      for args <- [
+            ["-XGET", "search/issues", "-fq=bug"],
+            ["-iXget", "repos/o/r"],
+            ["-X", "PUT", "-X", "GET", "repos/o/r"],
+            ["repos/o/r/issues", "--jq", ".[].title", "--paginate"],
+            ["repos/o/r/issues", "-q.[].title", "-H", "Accept: application/json"],
+            ["repos/o/r/issues", "-q", "-X"],
+            ["-i", "--cache=1h", "-t", "{{.}}", "repos/o/r"],
+            ["--", "repos/o/r"]
+          ] do
+        assert CommandPolicy.classify("gh", ["api" | args]) == :allow,
+               "gh api #{Enum.join(args, " ")} is read-only"
+      end
+    end
+  end
+
   describe "git push" do
     test "pushing a feature branch is allowed" do
       assert :allow = CommandPolicy.classify("git", ["push", "origin", "fix/issue-42"])

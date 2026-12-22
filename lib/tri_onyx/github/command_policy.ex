@@ -15,6 +15,9 @@ defmodule TriOnyx.GitHub.CommandPolicy do
   - Unknown or unclassifiable invocations fall back to `{:approval, _}`,
     never `:allow`. `gh api` in particular is a general API escape hatch,
     so anything not recognizably read-only requires a human in the loop.
+  - The argv is read the way gh's own flag parser (pflag) reads it. Where
+    the policy cannot be sure it agrees with gh — a flag it does not know,
+    or a flag placed before the subcommand — the verdict is approval.
   - Pushes that target a protected branch are denied — the sanctioned
     path to the default branch is a pull request. GitHub-side branch
     protection (plus a fine-grained token without bypass permission)
@@ -84,9 +87,23 @@ defmodule TriOnyx.GitHub.CommandPolicy do
   # `--all`/`--mirror` are denied outright above; these are gated instead.
   @push_approval_flags ~w(--tags --force -f --delete)
 
+  # Every flag `gh api` accepts, by whether it consumes a value. Needed to
+  # tell a flag from another flag's value; unknown flags require approval.
+  @api_value_flags ~w(cache field header hostname input jq method preview raw-field template)
+  @api_bool_flags ~w(help include paginate silent slurp verbose)
+  @api_value_shorts %{
+    "F" => "field",
+    "H" => "header",
+    "X" => "method",
+    "f" => "raw-field",
+    "p" => "preview",
+    "q" => "jq",
+    "t" => "template"
+  }
+
   # Flags on `gh api` that attach a request body (and flip the default
   # method to POST when no explicit method is given).
-  @api_body_flags ~w(-f -F --field --raw-field --input)
+  @api_body_flags ~w(field raw-field input)
 
   @doc "Branch names treated as protected push targets by default."
   @spec protected_branches() :: [String.t()]
@@ -127,7 +144,10 @@ defmodule TriOnyx.GitHub.CommandPolicy do
       matches?(@gh_deny, group, sub) ->
         {:deny, "gh #{Enum.join(Enum.reject([group, sub], &is_nil/1), " ")} is not allowed"}
 
-      matches?(@gh_allow, group, sub) ->
+      # A flag before the subcommand may take the next element as its value
+      # (`pr -R view merge 7` runs `merge`), so `sub` is only trusted when
+      # it directly follows the group.
+      matches?(@gh_allow, group, List.first(rest)) ->
         :allow
 
       true ->
@@ -136,42 +156,71 @@ defmodule TriOnyx.GitHub.CommandPolicy do
   end
 
   defp classify_gh_api(args) do
-    method = api_method(args)
-    has_body = Enum.any?(args, &api_body_flag?/1)
+    case parse_api_flags(args, []) do
+      {:ok, flags} ->
+        # Flags are accumulated newest first: gh lets the last one win.
+        method = with {_, value} <- List.keyfind(flags, "method", 0), do: String.upcase(value)
+        has_body = Enum.any?(flags, fn {name, _} -> name in @api_body_flags end)
 
-    cond do
-      method in ["GET", "HEAD"] ->
-        # Explicit read-only method; -f/-F become query parameters.
-        :allow
+        cond do
+          method in ["GET", "HEAD"] ->
+            # Explicit read-only method; -f/-F become query parameters.
+            :allow
 
-      is_nil(method) and not has_body ->
-        # gh api defaults to GET when no body fields are given.
-        :allow
+          is_nil(method) and not has_body ->
+            # gh api defaults to GET when no body fields are given.
+            :allow
 
-      true ->
-        {:approval, "gh api with method #{method || "POST"} mutates state"}
+          true ->
+            {:approval, "gh api with method #{method || "POST"} mutates state"}
+        end
+
+      {:error, arg} ->
+        {:approval, "gh api option #{inspect(arg)} is not recognized, so its method is unknown"}
     end
   end
 
-  defp api_method(args) do
-    case Enum.split_while(args, &(&1 not in ["-X", "--method"])) do
-      {_, [_flag, method | _]} ->
-        String.upcase(method)
+  # Mirrors pflag's parsing: values may be separate (`-X PUT`), attached
+  # (`-XPUT`, `-X=PUT`, `--method=PUT`) or follow boolean shorts in a
+  # cluster (`-iXPUT`), and a value may itself look like a flag
+  # (`-f --method=GET` is a body field, not a method).
+  defp parse_api_flags([], acc), do: {:ok, acc}
+  defp parse_api_flags(["--" | _positional], acc), do: {:ok, acc}
 
-      _ ->
-        Enum.find_value(args, fn arg ->
-          case String.split(arg, "=", parts: 2) do
-            [flag, method] when flag in ["-X", "--method"] -> String.upcase(method)
-            _ -> nil
-          end
-        end)
+  defp parse_api_flags(["--" <> long = arg | rest], acc) do
+    case String.split(long, "=", parts: 2) do
+      [name | _] when name in @api_bool_flags -> parse_api_flags(rest, acc)
+      [name, value] when name in @api_value_flags -> parse_api_flags(rest, [{name, value} | acc])
+      [name] when name in @api_value_flags -> take_api_value(name, arg, rest, acc)
+      _ -> {:error, arg}
     end
   end
 
-  defp api_body_flag?(arg) do
-    arg in @api_body_flags or
-      Enum.any?(@api_body_flags, &String.starts_with?(arg, &1 <> "="))
+  defp parse_api_flags(["-" <> shorts = arg | rest], acc) when shorts != "",
+    do: parse_api_shorts(shorts, arg, rest, acc)
+
+  defp parse_api_flags([_positional | rest], acc), do: parse_api_flags(rest, acc)
+
+  # `-i` (`--include`) is the only boolean short.
+  defp parse_api_shorts("i", _arg, rest, acc), do: parse_api_flags(rest, acc)
+  defp parse_api_shorts("i=" <> _bool, _arg, rest, acc), do: parse_api_flags(rest, acc)
+  defp parse_api_shorts("i" <> more, arg, rest, acc), do: parse_api_shorts(more, arg, rest, acc)
+
+  defp parse_api_shorts(shorts, arg, rest, acc) do
+    {short, value} = String.split_at(shorts, 1)
+
+    case {Map.get(@api_value_shorts, short), value} do
+      {nil, _} -> {:error, arg}
+      {name, ""} -> take_api_value(name, arg, rest, acc)
+      {name, "=" <> value} -> parse_api_flags(rest, [{name, value} | acc])
+      {name, value} -> parse_api_flags(rest, [{name, value} | acc])
+    end
   end
+
+  defp take_api_value(name, _arg, [value | rest], acc),
+    do: parse_api_flags(rest, [{name, value} | acc])
+
+  defp take_api_value(_name, arg, [], _acc), do: {:error, arg}
 
   defp matches?(table, group, sub) do
     case Map.get(table, group) do
