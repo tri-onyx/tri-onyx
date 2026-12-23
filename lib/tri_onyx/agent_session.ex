@@ -1060,56 +1060,18 @@ defmodule TriOnyx.AgentSession do
       agent_name = state.definition.name
 
       Task.start(fn ->
-        proceed =
-          if ToolRegistry.requires_approval?("SendEmail") do
-            # Read draft for approval context
-            draft_summary = read_draft_summary(host_path)
-
-            {:ok, approval_id} =
-              BCP.ApprovalQueue.submit(%{
-                kind: "action",
-                agent_name: agent_name,
-                session_id: session_id,
-                tool_name: "SendEmail",
-                tool_input: Map.merge(%{"draft_path" => draft_path}, draft_summary)
-              })
-
-            approval_frame =
-              Jason.encode!(%{
-                "type" => "approval_request",
-                "approval_id" => approval_id,
-                "kind" => "action",
-                "from_agent" => agent_name,
-                "to_agent" => "",
-                "category" => 0,
-                "query_summary" => "SendEmail: #{Map.get(draft_summary, "subject", draft_path)}",
-                "response_content" => format_draft_for_approval(draft_summary),
-                "anomalies" => []
-              })
-
-            TriOnyx.ConnectorHandler.broadcast_to_connectors(approval_frame)
-
-            case BCP.ApprovalQueue.await_decision(BCP.ApprovalQueue, approval_id) do
-              {:approved, _item} -> :proceed
-              {:rejected, reason} -> {:rejected, reason}
-              {:error, :timeout} -> {:rejected, "approval timed out"}
-            end
-          else
-            :proceed
-          end
-
-        case proceed do
-          :proceed ->
-            case TriOnyx.Connectors.Email.send_email(host_path) do
-              {:ok, message_id} ->
-                AgentPort.send_send_email_response(port, req_id, true, "sent", message_id)
-
-              {:error, reason} ->
-                AgentPort.send_send_email_response(port, req_id, false, reason)
-            end
-
+        # Load the draft exactly once. The agent can rewrite the file while
+        # the human is deciding, so the approved copy must be the sent copy.
+        with {:ok, draft} <- TriOnyx.Connectors.Email.load_draft(host_path),
+             :proceed <- await_email_approval(agent_name, session_id, draft_path, draft),
+             {:ok, message_id} <- TriOnyx.Connectors.Email.send_draft(draft) do
+          AgentPort.send_send_email_response(port, req_id, true, "sent", message_id)
+        else
           {:rejected, reason} ->
             AgentPort.send_send_email_response(port, req_id, false, "approval rejected: #{reason}")
+
+          {:error, reason} ->
+            AgentPort.send_send_email_response(port, req_id, false, reason)
         end
       end)
 
@@ -1981,21 +1943,45 @@ defmodule TriOnyx.AgentSession do
 
   defp format_bcp_error(reason), do: inspect(reason)
 
-  # Reads a draft JSON file and returns a map with to/subject/body for approval context.
-  @spec read_draft_summary(String.t()) :: map()
-  defp read_draft_summary(host_path) do
-    case File.read(host_path) do
-      {:ok, contents} ->
-        case Jason.decode(contents) do
-          {:ok, draft} ->
-            Map.take(draft, ["to", "subject", "body", "cc", "in_reply_to"])
+  # Submits a loaded email draft to the ApprovalQueue and blocks (inside the
+  # calling Task) until a human decides.
+  @spec await_email_approval(String.t(), String.t(), String.t(), map()) ::
+          :proceed | {:rejected, String.t()}
+  defp await_email_approval(agent_name, session_id, draft_path, draft) do
+    if ToolRegistry.requires_approval?("SendEmail") do
+      draft_summary = Map.take(draft, ["to", "subject", "body", "cc", "in_reply_to"])
 
-          _ ->
-            %{}
-        end
+      {:ok, approval_id} =
+        BCP.ApprovalQueue.submit(%{
+          kind: "action",
+          agent_name: agent_name,
+          session_id: session_id,
+          tool_name: "SendEmail",
+          tool_input: Map.merge(%{"draft_path" => draft_path}, draft_summary)
+        })
 
-      _ ->
-        %{}
+      approval_frame =
+        Jason.encode!(%{
+          "type" => "approval_request",
+          "approval_id" => approval_id,
+          "kind" => "action",
+          "from_agent" => agent_name,
+          "to_agent" => "",
+          "category" => 0,
+          "query_summary" => "SendEmail: #{Map.get(draft_summary, "subject", draft_path)}",
+          "response_content" => format_draft_for_approval(draft_summary),
+          "anomalies" => []
+        })
+
+      TriOnyx.ConnectorHandler.broadcast_to_connectors(approval_frame)
+
+      case BCP.ApprovalQueue.await_decision(BCP.ApprovalQueue, approval_id) do
+        {:approved, _item} -> :proceed
+        {:rejected, reason} -> {:rejected, reason}
+        {:error, :timeout} -> {:rejected, "approval timed out"}
+      end
+    else
+      :proceed
     end
   end
 

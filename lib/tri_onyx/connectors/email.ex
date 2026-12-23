@@ -8,6 +8,8 @@ defmodule TriOnyx.Connectors.Email do
   ## Public API
 
   - `send_email/1` — reads a draft JSON file and sends via SMTP
+  - `load_draft/1` / `send_draft/1` — the same in two steps, so an approval
+    can be collected on exactly the content that is sent
   - `move_email/4` — moves an email between IMAP folders + filesystem
   - `create_folder/2` — creates an IMAP folder + filesystem directory
   """
@@ -26,9 +28,33 @@ defmodule TriOnyx.Connectors.Email do
   """
   @spec send_email(String.t()) :: {:ok, String.t()} | {:error, String.t()}
   def send_email(host_draft_path) do
-    with {:ok, contents} <- read_draft(host_draft_path),
-         {:ok, draft} <- parse_draft(contents),
-         {:ok, config} <- get_smtp_config(),
+    with {:ok, draft} <- load_draft(host_draft_path) do
+      send_draft(draft)
+    end
+  end
+
+  @doc """
+  Reads and validates a draft JSON file.
+
+  The file lives in the agent's writable tree and can change at any moment.
+  Callers that need a human to approve the draft must load it once, show that
+  copy, and pass the same copy to `send_draft/1`.
+  """
+  @spec load_draft(String.t()) :: {:ok, map()} | {:error, String.t()}
+  def load_draft(host_draft_path) do
+    with {:ok, contents} <- read_draft(host_draft_path) do
+      parse_draft(contents)
+    end
+  end
+
+  @doc """
+  Sends a draft previously returned by `load_draft/1`.
+
+  Returns `{:ok, message_id}` on success.
+  """
+  @spec send_draft(map()) :: {:ok, String.t()} | {:error, String.t()}
+  def send_draft(draft) do
+    with {:ok, config} <- get_smtp_config(),
          {:ok, message_id, raw_message} <- deliver_smtp(draft, config) do
       # Best-effort copy to IMAP Sent folder
       imap_append(raw_message, "Sent")

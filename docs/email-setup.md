@@ -183,8 +183,9 @@ The agent writes a draft JSON file, then calls the `SendEmail` tool:
 }
 ```
 
-The gateway reads the draft, validates it, and sends via SMTP. The agent
-never sees SMTP credentials.
+The gateway reads the draft once, validates it, asks a human to approve that
+copy, and sends the approved copy via SMTP. Edits made to the draft file after
+the `SendEmail` call are ignored. The agent never sees SMTP credentials.
 
 ### Folder operations
 
