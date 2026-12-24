@@ -277,7 +277,9 @@ messages: a Controller emits `bcp_query_request` (`request_id`, `to`,
 Reader or returns `bcp_query_error` to the Controller. The Reader answers
 with `bcp_response`, the gateway validates it (`bcp_validation_result`
 back to the Reader) and delivers it to the Controller as
-`bcp_response_delivery`.
+`bcp_response_delivery`. Only `context`, `fields`, `questions`, `directive`
+and `max_words` are read from `spec`; the category, sender, reader and ids
+always come from the gateway's own view of the request.
 
 ---
 

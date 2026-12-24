@@ -29,6 +29,11 @@ defmodule TriOnyx.BCP.Channel do
   # call send_query/receive_response read/write to it but don't own it.
   @pending_queries_table :bcp_pending_queries
 
+  # The only attributes a controller agent may set through its (string-keyed,
+  # JSON-decoded) query spec. Everything else about a query — id, category,
+  # sender, reader, session — is set by the gateway under atom keys.
+  @agent_spec_keys ~w(context fields questions directive max_words)
+
   @type query_spec :: map()
 
   @doc """
@@ -245,8 +250,12 @@ defmodule TriOnyx.BCP.Channel do
   defp build_query(from_agent, to_agent, spec) do
     session_id = Map.get(spec, :session_id, "bcp-#{:crypto.strong_rand_bytes(4) |> Base.encode16(case: :lower)}")
 
+    # Query.new/1 folds string and atom keys together with the string key
+    # winning, so an unfiltered spec could replace the category that was just
+    # rate-checked, or the sender the response will be delivered to.
     attrs =
       spec
+      |> Map.filter(fn {key, _} -> is_atom(key) or key in @agent_spec_keys end)
       |> Map.put(:from, from_agent)
       |> Map.put(:to, to_agent)
       |> Map.put(:session_id, session_id)

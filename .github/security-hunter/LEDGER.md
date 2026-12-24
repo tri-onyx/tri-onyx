@@ -1,0 +1,5 @@
+# Security Hunter Ledger
+
+- 2026-12-24 | FIXED     | sandbox-exec | BCP query spec could override the gateway-set category, sender, reader and ids (string keys win in Query.normalize_keys), bypassing per-category rate limits/denials and steering taint-neutral responses to another agent | lib/tri_onyx/bcp/channel.ex
+- 2026-12-24 | DOWNGRADED| sandbox-exec | `check_category_rate/4` builds the atom `:"cat#{cat}"` from the agent-supplied integer category before validating it, so a controller agent forging `bcp_query_request` frames can mint unbounded atoms and may exhaust the gateway's atom table; needs a 1..3 guard. Good candidate for the next run | lib/tri_onyx/bcp/channel.ex
+- 2026-12-24 | DOWNGRADED| sandbox-exec | Reflection sessions read `/reflection-logs` (full transcripts of possibly high-sensitivity sessions) but `classify_read_sensitivity/2` rates any path outside /workspace and /repos as :low, so the committed reflection report can be under-labelled; the right level needs a design decision | lib/tri_onyx/information_classifier.ex
