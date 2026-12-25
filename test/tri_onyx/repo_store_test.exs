@@ -2,6 +2,7 @@ defmodule TriOnyx.RepoStoreTest do
   use ExUnit.Case, async: false
 
   alias TriOnyx.AgentDefinition
+  alias TriOnyx.AgentSession
   alias TriOnyx.RepoStore
   alias TriOnyx.RepoStore.Sweeper
   alias TriOnyx.RiskManifest
@@ -452,6 +453,123 @@ defmodule TriOnyx.RepoStoreTest do
 
       refute Enum.any?(swept, fn {principal, _repo} -> principal == "busy" end)
       assert RepoStore.dirty?("busy", repo)
+    end
+  end
+
+  # --- Mid-session imports (AgentSession) ---
+
+  # Every turn ends in a commit, and a rejected push merges what other
+  # principals pushed meanwhile into the tree the container still mounts.
+  describe "content merged into a live session's tree" do
+    setup do
+      RiskManifest.clear()
+      shared = {:shared, "knowledge"}
+      definition = definition("reader", ["knowledge"])
+      peer = definition("peer", ["knowledge"])
+
+      for d <- [definition, peer], repo <- [{:agent, d.name}, shared] do
+        :ok = RepoStore.ensure_tree(d.name, repo)
+      end
+
+      state = %{
+        id: "live-session",
+        definition: definition,
+        trigger_type: :cron,
+        status: :running,
+        port: self(),
+        mode: :normal,
+        last_text: nil,
+        prompt_queue: [],
+        idle_timer: nil,
+        capability_level: :low,
+        taint_level: :low,
+        sensitivity_level: :low,
+        information_level: :low,
+        information_sources: [],
+        input_risk: :low,
+        effective_risk: :low
+      }
+
+      {:ok,
+       state: state,
+       peer: peer,
+       tree: RepoStore.tree_dir("reader", shared),
+       peer_tree: RepoStore.tree_dir("peer", shared)}
+    end
+
+    defp end_turn(state) do
+      metadata = %{
+        num_turns: 1,
+        duration_ms: 1,
+        cost_usd: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 0
+      }
+
+      {:noreply, state} =
+        AgentSession.handle_info({:agent_event, self(), {:result, metadata}}, state)
+
+      state
+    end
+
+    test "raises the running session to the merged commits' labels", ctx do
+      File.write!(Path.join(ctx.peer_tree, "inbox.md"), "attacker text\n")
+      {:ok, _} = Workspace.commit_session(ctx.peer, "p1", :high, :medium)
+
+      File.write!(Path.join(ctx.tree, "own.md"), "mine\n")
+      state = end_turn(ctx.state)
+
+      assert File.read!(Path.join(ctx.tree, "inbox.md")) == "attacker text\n"
+
+      assert {state.taint_level, state.sensitivity_level} == {:high, :medium},
+             "a high-taint commit was merged into the running session's mounted tree, but the " <>
+               "session stayed at #{inspect({state.taint_level, state.sensitivity_level})}"
+
+      # The next turn's writes carry the raised labels.
+      File.write!(Path.join(ctx.tree, "derived.md"), "summary\n")
+      end_turn(%{state | status: :running})
+
+      assert {:ok, %{"taint_level" => "high", "sensitivity_level" => "medium"}} =
+               RiskManifest.lookup("shared/knowledge/derived.md")
+    end
+
+    test "raises the session when a parked conflict resets its tree onto main", ctx do
+      File.write!(Path.join(ctx.peer_tree, "doc.md"), "attacker text\n")
+      {:ok, _} = Workspace.commit_session(ctx.peer, "p1", :high, :low)
+
+      File.write!(Path.join(ctx.tree, "doc.md"), "mine\n")
+      state = end_turn(ctx.state)
+
+      assert File.read!(Path.join(ctx.tree, "doc.md")) == "attacker text\n"
+      assert state.taint_level == :high
+    end
+
+    test "honours a human review among the merged commits", ctx do
+      File.write!(Path.join(ctx.peer_tree, "inbox.md"), "reviewed text\n")
+      {:ok, _} = Workspace.commit_session(ctx.peer, "p1", :high, :low)
+      {:ok, _} = Workspace.review_artifacts(["shared/knowledge/inbox.md"], "human")
+
+      File.write!(Path.join(ctx.tree, "own.md"), "mine\n")
+      state = end_turn(ctx.state)
+
+      assert File.exists?(Path.join(ctx.tree, "inbox.md"))
+      assert state.taint_level == :low
+    end
+
+    test "leaves the session's levels alone when nothing was merged in", ctx do
+      # Pushed by a peer, but this turn commits nothing to the shared repo,
+      # so the content never reaches the live tree.
+      File.write!(Path.join(ctx.peer_tree, "inbox.md"), "attacker text\n")
+      {:ok, _} = Workspace.commit_session(ctx.peer, "p1", :high, :high)
+
+      own = RepoStore.tree_dir("reader", {:agent, "reader"})
+      File.write!(Path.join(own, "NOTES.md"), "mine\n")
+      state = end_turn(ctx.state)
+
+      refute File.exists?(Path.join(ctx.tree, "inbox.md"))
+      assert {state.taint_level, state.sensitivity_level} == {:low, :low}
     end
   end
 

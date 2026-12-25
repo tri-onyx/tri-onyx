@@ -300,6 +300,26 @@ defmodule TriOnyx.RiskManifest do
   @spec log_format() :: String.t()
   def log_format, do: @log_format
 
+  @doc """
+  Returns `{:ok, {max_taint, max_sensitivity}}` over the files changed by
+  the commits a principal's working tree gained since `since`.
+
+  Read from the commits' own trailers rather than the live table: another
+  session's push is visible in git before its `put/5` lands here.
+  """
+  @spec max_labels_since(RepoStore.principal(), RepoStore.repo_id(), String.t()) ::
+          {:ok, {atom(), atom()}} | {:error, term()}
+  def max_labels_since(principal, repo_id, since) do
+    args = ["--no-renames", "--name-status", "--format=#{@log_format}"]
+
+    with {:ok, output} <- RepoStore.tree_log_since(principal, repo_id, since, args) do
+      prefix = TriOnyx.Workspace.canonical_for_repo(repo_id, "")
+      entries = output |> rebuild_entries(prefix) |> Map.values()
+
+      {:ok, {max_level(entries, "taint_level"), max_level(entries, "sensitivity_level")}}
+    end
+  end
+
   # Walks one repo's commits newest → oldest, prefixing repo-relative
   # paths with the repo's canonical prefix ("agents/<name>/" or
   # "shared/<name>/"). The first provenance commit seen for a path wins;
@@ -423,6 +443,13 @@ defmodule TriOnyx.RiskManifest do
   @spec first_value(String.t()) :: String.t() | nil
   defp first_value(field) do
     field |> String.split(<<0x1E>>, trim: true) |> List.first()
+  end
+
+  @spec max_level([map()], String.t()) :: atom()
+  defp max_level(entries, key) do
+    entries
+    |> Enum.reduce("low", &higher_of_strings(&1[key], &2))
+    |> String.to_existing_atom()
   end
 
   @spec higher_of(atom(), atom()) :: atom()
