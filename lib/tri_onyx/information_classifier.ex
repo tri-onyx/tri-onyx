@@ -153,8 +153,9 @@ defmodule TriOnyx.InformationClassifier do
   Computing it once is only sound because of `TriOnyx.RepoStore`'s mount
   stability invariant: no tree mounted into a running container changes
   under it — `_ro` refreshes are deferred while a session holds the mount,
-  and the sweeper never touches a claimed tree. If that invariant is ever
-  relaxed, this floor has to be recomputed whenever a mount moves.
+  and the sweeper never touches a claimed tree. The session's own commits
+  are the exception (their push may merge in other principals' work);
+  `classify_tree_moves/2` covers those.
   """
   @spec classify_readable_repos(TriOnyx.AgentDefinition.t()) :: classification()
   def classify_readable_repos(definition) do
@@ -176,6 +177,33 @@ defmodule TriOnyx.InformationClassifier do
       end
 
     %{taint: taint, sensitivity: sensitivity, reason: reason}
+  end
+
+  @doc """
+  Classifies content that moved into a session's rw trees while it was
+  running.
+
+  `heads` is `TriOnyx.RepoStore.rw_tree_heads/1` from before the session's
+  commit. If the push had to merge other principals' commits, the live
+  mount now holds content the session-start floor never saw, so the
+  session must be raised to its labels. Fails closed: a range that can't
+  be read is classified at the unlabeled floor.
+  """
+  @spec classify_tree_moves(TriOnyx.AgentDefinition.t(), %{
+          TriOnyx.RepoStore.repo_id() => String.t()
+        }) :: classification()
+  def classify_tree_moves(definition, heads) do
+    Enum.reduce(heads, %{taint: :low, sensitivity: :low, reason: "mounted repos unchanged"}, fn
+      {repo_id, since}, acc ->
+        {taint, sensitivity} =
+          case TriOnyx.RiskManifest.max_labels_since(definition.name, repo_id, since) do
+            {:ok, labels} -> labels
+            {:error, _reason} -> TriOnyx.Workspace.unlabeled_levels()
+          end
+
+        moved = %{taint: taint, sensitivity: sensitivity, reason: ""}
+        %{higher_levels(acc, moved) | reason: "commits merged into mounted repos mid-session"}
+    end)
   end
 
   @doc """

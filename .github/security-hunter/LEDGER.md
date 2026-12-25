@@ -1,0 +1,2 @@
+- 2026-12-25 | FIXED     | repo-store  | Raise a live session to the labels of commits its push merges into mounted trees | lib/tri_onyx/agent_session.ex, lib/tri_onyx/repo_store.ex
+- 2026-12-25 | DOWNGRADED| repo-store  | When two agents edit different hunks of one shared file, git merges both but the file keeps only the last committer's labels, so a low session can relabel a high file. A durable fix needs trailers on merge commits, which RiskManifest replay ignores | lib/tri_onyx/workspace.ex, lib/tri_onyx/risk_manifest.ex

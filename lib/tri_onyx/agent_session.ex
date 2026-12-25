@@ -23,6 +23,7 @@ defmodule TriOnyx.AgentSession do
   alias TriOnyx.AuditLog
   alias TriOnyx.EventBus
   alias TriOnyx.InformationClassifier
+  alias TriOnyx.RepoStore
   alias TriOnyx.RiskScorer
   alias TriOnyx.SensitivityMatrix
   alias TriOnyx.SessionLogger
@@ -771,6 +772,7 @@ defmodule TriOnyx.AgentSession do
 
     # Only files in the agent's OWN tree can be submitted and pinned.
     resolved = Workspace.agent_host_path(state.definition.name, path)
+    heads = RepoStore.rw_tree_heads(state.definition)
 
     cond do
       match?({:error, _}, resolved) ->
@@ -804,7 +806,7 @@ defmodule TriOnyx.AgentSession do
         end
     end
 
-    {:noreply, state}
+    {:noreply, raise_to_tree_moves(state, heads)}
   end
 
   defp handle_agent_event({:speak_request, req_id, text, voice}, state) do
@@ -1939,6 +1941,8 @@ defmodule TriOnyx.AgentSession do
     # session's final labels, and one commit per repo is pushed to the
     # bare repos. Reflection runs mount the same trees, so this applies
     # to them too.
+    heads = RepoStore.rw_tree_heads(state.definition)
+
     {:ok, _results} =
       Workspace.commit_session(
         state.definition,
@@ -1947,7 +1951,15 @@ defmodule TriOnyx.AgentSession do
         state.sensitivity_level
       )
 
-    state
+    raise_to_tree_moves(state, heads)
+  end
+
+  # A push may merge other principals' commits into trees this session's
+  # container still has mounted, after its read floor was computed. The
+  # session keeps running (further turns), so it takes on their labels.
+  @spec raise_to_tree_moves(t(), %{RepoStore.repo_id() => String.t()}) :: t()
+  defp raise_to_tree_moves(state, heads) do
+    elevate_risk(state, InformationClassifier.classify_tree_moves(state.definition, heads))
   end
 
   @spec cancel_timer(reference() | nil) :: :ok

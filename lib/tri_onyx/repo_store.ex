@@ -54,7 +54,12 @@ defmodule TriOnyx.RepoStore do
   read, which only holds if what it can read cannot change mid-session:
 
   - rw trees are only synced by `prepare_session/1`, before the container
-    starts, and written only by the session itself
+    starts, and written only by the session itself. The one exception is
+    the session's own commit: when its push is rejected, the fetch+merge
+    (or the reset after a parked conflict) brings other principals'
+    commits into the live tree. `AgentSession` therefore raises the
+    session to the labels of whatever a commit pulled in
+    (`InformationClassifier.classify_tree_moves/2`)
   - `refresh_ro/1` is *deferred* while any live session mounts that repo's
     `_ro` checkout — a push by another agent updates the bare repo but not
     the checkout being read. The deferred refresh happens naturally at the
@@ -539,6 +544,40 @@ defmodule TriOnyx.RepoStore do
   def head(repo_id) do
     case git_in(bare_dir(repo_id), ["rev-parse", @default_branch]) do
       {sha, 0} -> {:ok, String.trim(sha)}
+      {out, code} -> {:error, {:git_failed, code, out}}
+    end
+  end
+
+  @doc """
+  Checked-out commit of each rw tree an agent session mounts, keyed by repo.
+
+  Taken before a mid-session commit and handed to
+  `TriOnyx.InformationClassifier.classify_tree_moves/2` afterwards, to
+  detect content the commit's push merged in from other principals. Trees
+  that don't exist yet are omitted — nothing can have them mounted.
+  """
+  @spec rw_tree_heads(TriOnyx.AgentDefinition.t()) :: %{repo_id() => String.t()}
+  def rw_tree_heads(%{name: name} = definition) do
+    %{self: self_repo, write: write} = grants(definition)
+
+    for repo_id <- [self_repo | write],
+        gd = gitdir(name, repo_id),
+        File.dir?(gd),
+        {sha, 0} <- [git_in(gd, ["rev-parse", "HEAD"])],
+        into: %{} do
+      {repo_id, String.trim(sha)}
+    end
+  end
+
+  @doc """
+  Like `log/2`, but for the commits a principal's working tree gained
+  since `since` (exclusive).
+  """
+  @spec tree_log_since(principal(), repo_id(), String.t(), [String.t()]) ::
+          {:ok, String.t()} | {:error, term()}
+  def tree_log_since(principal, repo_id, since, args) do
+    case git_in(gitdir(principal, repo_id), ["log" | args] ++ ["#{since}..HEAD"]) do
+      {out, 0} -> {:ok, out}
       {out, code} -> {:error, {:git_failed, code, out}}
     end
   end
