@@ -176,8 +176,10 @@ effect on the store is bounded:
 - **TTL:** tokenless registrations older than `client_ttl_seconds` (default 30
   days) are pruned.
 
-Parked `/authorize` transactions are capped too (64, oldest evicted first), so
-`/authorize` cannot be used to grow memory either.
+Parked `/authorize` transactions are capped too (64), so `/authorize` cannot be
+used to grow memory either. At the cap, the client with the most parked
+transactions loses its oldest one, so a client flooding `/authorize` displaces
+its own transactions rather than the login the operator is completing.
 
 ### The login is bound to the initiating browser
 

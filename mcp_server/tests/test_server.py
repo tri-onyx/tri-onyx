@@ -13,6 +13,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.mcpserver.exceptions import ToolError
 from starlette.testclient import TestClient
 
+import mcp_server.auth as auth_module
 from mcp_server.auth import TriOnyxAuthProvider
 from mcp_server.config import ConfigError, parse_config
 from mcp_server.gateway_bridge import GatewayError, TurnStatus, make_room_id
@@ -380,6 +381,37 @@ def test_login_without_the_txn_cookie_is_refused(client, wired):
     assert response.status_code == 400
     assert "location" not in response.headers
     assert provider._codes == {}
+
+
+def test_authorize_flood_cannot_evict_the_operators_parked_login(client, wired):
+    """/authorize is unauthenticated and its table of parked transactions is
+    capped. One registered client flooding it must only displace its own
+    transactions: otherwise anyone who knows the URL can keep the operator
+    from ever finishing a login.
+    """
+    _config, _provider, _mcp, app = wired
+
+    # The operator's browser: parked, now typing the password.
+    client_id = register_client(client).json()["client_id"]
+    location = authorize(client, client_id).headers["location"]
+    txn = parse_qs(urlsplit(location).query)["txn"][0]
+
+    # Another browser: one registration, then enough requests to fill the table.
+    attacker = TestClient(app, base_url="https://testserver")
+    attacker_id = register_client(attacker).json()["client_id"]
+    for _ in range(auth_module._MAX_PENDING):
+        assert authorize(attacker, attacker_id).status_code == 302
+
+    response = client.post(
+        "/login",
+        data={"txn": txn, "password": OPERATOR_PASSWORD},
+        follow_redirects=False,
+    )
+    assert response.status_code == 302, (
+        "another client's /authorize flood evicted the operator's parked login: "
+        f"the correct password got {response.status_code}"
+    )
+    assert response.headers["location"].startswith(CLAUDE_REDIRECT)
 
 
 def test_login_page_csp_allows_the_callback_redirect(client):
