@@ -25,6 +25,7 @@ import hmac
 import logging
 import secrets
 import time
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -102,8 +103,8 @@ class _CompletedLogin:
 _COMPLETED_LOGIN_TTL = 60.0
 
 #: Ceiling on parked /authorize transactions. Any registered client can park
-#: one, so the table is bounded; the oldest goes first (it is the closest to its
-#: TTL anyway, and the operator is working on the newest).
+#: one, so the table is bounded; the client holding the most parked transactions
+#: pays for the overflow (see ``_evict_one_pending``).
 _MAX_PENDING = 64
 
 
@@ -259,6 +260,30 @@ class TriOnyxAuthProvider(
             if record.expires_at < now:
                 self._codes.pop(code, None)
 
+    def _evict_one_pending(self) -> None:
+        """Drop the oldest transaction of the client that has parked the most.
+
+        ``/authorize`` is unauthenticated, so evicting the globally oldest entry
+        would let one client flood the operator's own transaction out while the
+        password is being typed. Charging the heaviest client means a flood
+        displaces itself.
+        """
+        parked = Counter(p.client_id for p in self._pending.values())
+        victim = min(
+            self._pending,
+            key=lambda t: (
+                -parked[self._pending[t].client_id],
+                self._pending[t].created_at,
+            ),
+        )
+        client_id = self._pending.pop(victim).client_id
+        logger.warning(
+            "Pending-authorization table full — evicted the oldest transaction "
+            "of client %s, which had %d parked",
+            client_id,
+            parked[client_id],
+        )
+
     # ------------------------------------------------------------------
     # Client registration (RFC 7591)
     # ------------------------------------------------------------------
@@ -358,12 +383,7 @@ class TriOnyxAuthProvider(
 
         self._prune_pending()
         while len(self._pending) >= _MAX_PENDING:
-            oldest = min(self._pending, key=lambda t: self._pending[t].created_at)
-            self._pending.pop(oldest, None)
-            logger.warning(
-                "Pending-authorization table full — evicted the oldest parked "
-                "transaction"
-            )
+            self._evict_one_pending()
         txn = secrets.token_urlsafe(_TXN_BYTES)
         self._pending[txn] = _PendingAuthorization(
             client_id=client.client_id,
