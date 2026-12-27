@@ -339,7 +339,7 @@ defmodule TriOnyx.TriggerRouter do
     session_key = Map.get(metadata, "session_key")
     session_label = Map.get(metadata, "session_label")
 
-    case AgentSupervisor.find_session(supervisor, definition.name, session_key) do
+    case find_target_session(supervisor, definition.name, trigger_type, session_key) do
       {:ok, pid} ->
         Logger.info("TriggerRouter: routing to existing session for '#{definition.name}'")
 
@@ -374,5 +374,20 @@ defmodule TriOnyx.TriggerRouter do
             error
         end
     end
+  end
+
+  # Keyless sessions (dashboard, heartbeat, cron) are wildcards in
+  # find_session/3. Untrusted chat senders must not be merged into one: they
+  # would share its conversation with the operator and with each other. They
+  # only ever continue the session of their own channel.
+  @spec find_target_session(GenServer.server(), String.t(), trigger_type(), String.t() | nil) ::
+          {:ok, pid()} | :error
+  defp find_target_session(supervisor, agent_name, :unverified_input, session_key)
+       when is_binary(session_key) do
+    AgentSupervisor.find_keyed_session(supervisor, agent_name, session_key)
+  end
+
+  defp find_target_session(supervisor, agent_name, _trigger_type, session_key) do
+    AgentSupervisor.find_session(supervisor, agent_name, session_key)
   end
 end

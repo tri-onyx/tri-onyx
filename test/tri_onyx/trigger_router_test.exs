@@ -1,9 +1,33 @@
+defmodule TriOnyx.TriggerRouterTest.FakeSession do
+  @moduledoc """
+  Stand-in for an AgentSession: answers `:get_status` with a configurable
+  `session_key` and forwards received prompts to the test process.
+  """
+  use GenServer
+
+  def start_link(opts), do: GenServer.start_link(__MODULE__, Map.new(opts))
+
+  @impl GenServer
+  def init(state), do: {:ok, state}
+
+  @impl GenServer
+  def handle_call(:get_status, _from, state) do
+    {:reply, Map.take(state, [:definition, :session_key]), state}
+  end
+
+  def handle_call({:prompt, content, _metadata}, _from, state) do
+    send(state.test_pid, {:prompt_received, self(), content})
+    {:reply, :ok, state}
+  end
+end
+
 defmodule TriOnyx.TriggerRouterTest do
   use ExUnit.Case
 
   alias TriOnyx.AgentDefinition
   alias TriOnyx.AgentSupervisor
   alias TriOnyx.TriggerRouter
+  alias TriOnyx.TriggerRouterTest.FakeSession
 
   @test_definition %AgentDefinition{
     name: "test-agent",
@@ -121,6 +145,71 @@ defmodule TriOnyx.TriggerRouterTest do
     # Note: Full dispatch tests that spawn agent sessions require the
     # Python runtime. These are covered in integration tests (Phase 10).
     # Here we test the routing logic and error handling.
+  end
+
+  describe "dispatch/2 session isolation" do
+    defp start_fake_session(supervisor, session_key) do
+      opts = [definition: @test_definition, session_key: session_key, test_pid: self()]
+
+      {:ok, pid} =
+        DynamicSupervisor.start_child(supervisor, %{
+          id: FakeSession,
+          start: {FakeSession, :start_link, [opts]},
+          restart: :temporary
+        })
+
+      pid
+    end
+
+    defp chat_event(type, session_key, payload) do
+      %{
+        type: type,
+        agent_name: "test-agent",
+        payload: payload,
+        metadata: %{"source" => "connector", "session_key" => session_key}
+      }
+    end
+
+    test "unverified sender is never merged into a keyless session", ctx do
+      keyless = start_fake_session(ctx.supervisor, nil)
+
+      assert {:ok, pid} =
+               TriggerRouter.dispatch(
+                 ctx.router,
+                 chat_event(:unverified_input, "test-agent:stranger", "hi")
+               )
+
+      assert pid != keyless,
+             "an untrusted sender joined a dashboard/heartbeat conversation that is not theirs"
+
+      refute_received {:prompt_received, ^keyless, _}
+    end
+
+    test "unverified sender continues the session of its own channel", ctx do
+      _keyless = start_fake_session(ctx.supervisor, nil)
+      _other = start_fake_session(ctx.supervisor, "test-agent:other")
+      own = start_fake_session(ctx.supervisor, "test-agent:stranger")
+
+      assert {:ok, ^own} =
+               TriggerRouter.dispatch(
+                 ctx.router,
+                 chat_event(:unverified_input, "test-agent:stranger", "again")
+               )
+
+      assert_received {:prompt_received, ^own, "again"}
+    end
+
+    test "verified sender still joins the running heartbeat session", ctx do
+      keyless = start_fake_session(ctx.supervisor, nil)
+
+      assert {:ok, ^keyless} =
+               TriggerRouter.dispatch(
+                 ctx.router,
+                 chat_event(:verified_input, "test-agent:owner", "hello")
+               )
+
+      assert_received {:prompt_received, ^keyless, "hello"}
+    end
   end
 
   describe "load_agents/1" do
