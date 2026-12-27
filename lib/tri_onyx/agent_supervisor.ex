@@ -117,6 +117,9 @@ defmodule TriOnyx.AgentSupervisor do
   than spawning a duplicate. Exact key matches are preferred over wildcard
   matches.
 
+  The wildcard joins a caller to a conversation that is not theirs, so
+  untrusted senders must be looked up with `find_keyed_session/3` instead.
+
   Returns `{:ok, pid}` if found, `:error` if no session exists for that agent.
   """
   @spec find_session(GenServer.server(), String.t(), String.t() | nil) :: {:ok, pid()} | :error
@@ -163,6 +166,35 @@ defmodule TriOnyx.AgentSupervisor do
 
     # Prefer exact key match, fall back to wildcard (nil-key) session
     exact_match || wildcard_match || :error
+  end
+
+  @doc """
+  Finds an active session by agent name and exact session key.
+
+  Unlike `find_session/3`, sessions without a stored key never match.
+
+  Returns `{:ok, pid}` if found, `:error` otherwise.
+  """
+  @spec find_keyed_session(GenServer.server(), String.t(), String.t()) :: {:ok, pid()} | :error
+  def find_keyed_session(supervisor \\ __MODULE__, agent_name, session_key)
+      when is_binary(agent_name) and is_binary(session_key) do
+    supervisor
+    |> DynamicSupervisor.which_children()
+    |> Enum.find_value(:error, fn
+      {:undefined, pid, :worker, _modules} when is_pid(pid) ->
+        try do
+          status = AgentSession.get_status(pid)
+
+          if status.definition.name == agent_name and
+               Map.get(status, :session_key) == session_key,
+             do: {:ok, pid}
+        catch
+          :exit, _ -> nil
+        end
+
+      _ ->
+        nil
+    end)
   end
 
   @doc """
