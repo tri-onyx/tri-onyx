@@ -2,6 +2,7 @@ defmodule TriOnyx.RepoStoreTest do
   use ExUnit.Case, async: false
 
   alias TriOnyx.AgentDefinition
+  alias TriOnyx.InformationClassifier
   alias TriOnyx.RepoStore
   alias TriOnyx.RepoStore.Sweeper
   alias TriOnyx.RiskManifest
@@ -497,6 +498,89 @@ defmodule TriOnyx.RepoStoreTest do
       assert {:error, _reason} = Workspace.review_artifacts(["shared/broken/x.md"], "sondre")
 
       assert {:ok, %{"taint_level" => "high"}} = RiskManifest.lookup("shared/broken/x.md")
+    end
+
+    # Two agents edit different lines of one shared file. Whoever pushes
+    # second gets a clean git merge, i.e. a file holding both edits.
+    defp merge_session_edits(first, second) do
+      RiskManifest.clear()
+      shared = {:shared, "knowledge"}
+      base = Enum.map_join(1..20, "", &"line #{&1}\n")
+
+      :ok = RepoStore.ensure_tree("seeder", shared)
+      File.write!(Path.join(RepoStore.tree_dir("seeder", shared), "log.md"), base)
+      {:ok, _} = Workspace.commit_session(definition("seeder", ["knowledge"]), "s0", :low, :low)
+
+      for name <- ["one", "two"] do
+        :ok = RepoStore.ensure_tree(name, {:agent, name})
+        :ok = RepoStore.ensure_tree(name, shared)
+      end
+
+      edit = fn name, from, to ->
+        path = Path.join(RepoStore.tree_dir(name, shared), "log.md")
+        File.write!(path, String.replace(File.read!(path), from, to))
+      end
+
+      edit.("one", "line 1\n", "edit from one\n")
+      edit.("two", "line 20\n", "edit from two\n")
+      File.write!(Path.join(RepoStore.tree_dir("two", shared), "own.md"), "two\n")
+
+      for {name, {taint, sensitivity}} <- [{"one", first}, {"two", second}] do
+        {:ok, results} =
+          Workspace.commit_session(definition(name, ["knowledge"]), name, taint, sensitivity)
+
+        assert {"knowledge", {:ok, sha}} = List.keyfind(results, "knowledge", 0)
+        assert is_binary(sha)
+      end
+
+      {:ok, head} = RepoStore.head(shared)
+      {:ok, merged} = RepoStore.read_file_at_commit(shared, head, "log.md")
+      assert merged =~ "edit from one" and merged =~ "edit from two"
+    end
+
+    defp labels(path) do
+      {:ok, entry} = RiskManifest.lookup(path)
+      {entry["taint_level"], entry["sensitivity_level"]}
+    end
+
+    test "a low session's merge does not relabel high content in the same file" do
+      merge_session_edits({:high, :medium}, {:low, :low})
+
+      assert labels("shared/knowledge/log.md") == {"high", "medium"},
+             "log.md contains a high-taint session's edit, but the low session that " <>
+               "merged into it last relabelled it #{inspect(labels("shared/knowledge/log.md"))}"
+
+      # Files only the low session wrote keep its own labels.
+      assert labels("shared/knowledge/own.md") == {"low", "low"}
+
+      assert %{taint: :high, sensitivity: :medium} =
+               InformationClassifier.classify_readable_repos(definition("reader", ["knowledge"]))
+    end
+
+    test "merged labels survive a manifest rebuild from git history" do
+      merge_session_edits({:high, :medium}, {:low, :low})
+      :ok = RiskManifest.reload()
+
+      assert labels("shared/knowledge/log.md") == {"high", "medium"},
+             "after a restart, log.md was relabelled " <>
+               inspect(labels("shared/knowledge/log.md"))
+
+      assert labels("shared/knowledge/own.md") == {"low", "low"}
+    end
+
+    test "merging two low sessions stays low" do
+      merge_session_edits({:low, :low}, {:low, :low})
+      assert labels("shared/knowledge/log.md") == {"low", "low"}
+    end
+
+    test "a human review of a merged file still resets its taint" do
+      merge_session_edits({:high, :low}, {:low, :medium})
+      assert labels("shared/knowledge/log.md") == {"high", "medium"}
+
+      {:ok, _} = Workspace.review_artifacts(["shared/knowledge/log.md"], "sondre")
+      assert labels("shared/knowledge/log.md") == {"low", "medium"}
+      :ok = RiskManifest.reload()
+      assert labels("shared/knowledge/log.md") == {"low", "medium"}
     end
   end
 end

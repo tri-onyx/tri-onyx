@@ -220,7 +220,7 @@ defmodule TriOnyx.ItemFeedback do
              paths: [rel_path]
            ) do
       canonical = Workspace.canonical_for_repo(repo_id, rel_path)
-      RiskManifest.put(author, [canonical], taint, sensitivity)
+      RiskManifest.put_commit(author, repo_id, sha, [canonical], taint, sensitivity)
       :ok
     else
       {:ok, :no_changes} ->
