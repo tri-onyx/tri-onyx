@@ -193,7 +193,9 @@ defmodule TriOnyx.Workspace do
   durable record, and the changed paths are recorded in the risk manifest
   with the session's final labels **only once the push succeeded** — a
   commit parked on a conflict branch is not on `main`, so labelling those
-  paths would describe content no reader can see. Their provenance stays
+  paths would describe content no reader can see. A file the push merged
+  with another principal's edits gets the higher of both sides' labels
+  (`TriOnyx.RiskManifest.put_commit/6`). A parked commit's provenance stays
   in the parked commit's trailers and is picked up if the branch is
   merged.
 
@@ -235,7 +237,15 @@ defmodule TriOnyx.Workspace do
           {:ok, sha} when is_binary(sha) ->
             if changed != [] and taint_level != nil do
               canonical = Enum.map(changed, &canonical_for_repo(repo, &1))
-              TriOnyx.RiskManifest.put(definition.name, canonical, taint_level, sensitivity_level)
+
+              TriOnyx.RiskManifest.put_commit(
+                definition.name,
+                repo,
+                sha,
+                canonical,
+                taint_level,
+                sensitivity_level
+              )
             end
 
             Logger.info(

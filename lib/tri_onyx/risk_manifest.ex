@@ -84,6 +84,40 @@ defmodule TriOnyx.RiskManifest do
   end
 
   @doc """
+  Records labels for the paths of a pushed session commit.
+
+  Like `put/5`, except for files the push had to merge with another
+  principal's edits: those hold content from both sides, so they take the
+  labels `RepoStore` put on the merge commit. Labelling them with the
+  committer's own levels would drop the other side's taint. Falls back to
+  the unlabeled floor when the history can't be read.
+  """
+  @spec put_commit(String.t(), RepoStore.repo_id(), String.t(), [String.t()], atom(), atom()) ::
+          :ok
+  def put_commit(agent_name, repo_id, sha, paths, taint_level, sensitivity_level) do
+    range = ["--merges", "--ancestry-path", "#{sha}..#{RepoStore.default_branch()}"]
+
+    case RepoStore.log(repo_id, log_args() ++ range) do
+      {:ok, output} ->
+        merged = rebuild_entries(output, canonical_prefix(repo_id))
+        put(agent_name, paths -- Map.keys(merged), taint_level, sensitivity_level)
+
+        Enum.each(merged, fn {path, entry} ->
+          put(agent_name, [path], level(entry["taint_level"]), level(entry["sensitivity_level"]))
+        end)
+
+      {:error, reason} ->
+        Logger.error(
+          "RiskManifest: cannot read merges on #{RepoStore.ref(repo_id)}: #{inspect(reason)} " <>
+            "— labelling #{length(paths)} path(s) at the unlabeled floor"
+        )
+
+        {taint, sensitivity} = TriOnyx.Workspace.unlabeled_levels()
+        put(agent_name, paths, taint, sensitivity)
+    end
+  end
+
+  @doc """
   Marks paths as human-reviewed: taint resets to `"low"`, sensitivity is
   kept (reviewing a file does not make its contents less confidential).
   """
@@ -232,19 +266,9 @@ defmodule TriOnyx.RiskManifest do
     total =
       RepoStore.list_repos()
       |> Enum.reduce(0, fn repo_id, acc ->
-        prefix =
-          case repo_id do
-            {:agent, name} -> "agents/#{name}/"
-            {:shared, name} -> "shared/#{name}/"
-          end
-
-        case RepoStore.log(repo_id, [
-               "--no-renames",
-               "--name-status",
-               "--format=#{@log_format}"
-             ]) do
+        case RepoStore.log(repo_id, log_args()) do
           {:ok, output} ->
-            entries = rebuild_entries(output, prefix)
+            entries = rebuild_entries(output, canonical_prefix(repo_id))
             :ets.insert(table, Map.to_list(entries))
             acc + map_size(entries)
 
@@ -299,6 +323,37 @@ defmodule TriOnyx.RiskManifest do
   """
   @spec log_format() :: String.t()
   def log_format, do: @log_format
+
+  @doc """
+  `git log` arguments that produce the output `rebuild_entries/2` parses.
+
+  `-c` makes merge commits list the files whose merged content differs
+  from every parent, i.e. those combining edits from both sides.
+  """
+  @spec log_args() :: [String.t()]
+  def log_args, do: ["-c", "--no-renames", "--name-status", "--format=#{@log_format}"]
+
+  @doc """
+  Highest taint and sensitivity recorded by the commits in `log_output`
+  (as produced with `log_args/0`), or `nil` when none carries labels.
+  """
+  @spec max_labels(String.t(), RepoStore.repo_id()) :: {String.t(), String.t()} | nil
+  def max_labels(log_output, repo_id) do
+    case log_output |> rebuild_entries(canonical_prefix(repo_id)) |> Map.values() do
+      [] ->
+        nil
+
+      entries ->
+        {highest(Enum.map(entries, & &1["taint_level"])),
+         highest(Enum.map(entries, & &1["sensitivity_level"]))}
+    end
+  end
+
+  @doc "Highest of a non-empty list of level strings."
+  @spec highest([String.t()]) :: String.t()
+  def highest(levels), do: Enum.reduce(levels, &higher_of_strings/2)
+
+  defp canonical_prefix(repo_id), do: TriOnyx.Workspace.canonical_for_repo(repo_id, "")
 
   # Walks one repo's commits newest → oldest, prefixing repo-relative
   # paths with the repo's canonical prefix ("agents/<name>/" or
@@ -375,6 +430,8 @@ defmodule TriOnyx.RiskManifest do
       case String.split(line, "\t", parts: 2) do
         ["D", path] -> [{:deleted, path}]
         [status, path] when status in ~w(A M T) -> [{:changed, path}]
+        # Merge commit under `-c`: one status letter per parent.
+        [<<a, b>>, path] when a in ~c"AMT" and b in ~c"AMT" -> [{:changed, path}]
         _ -> []
       end
     end)
@@ -424,6 +481,12 @@ defmodule TriOnyx.RiskManifest do
   defp first_value(field) do
     field |> String.split(<<0x1E>>, trim: true) |> List.first()
   end
+
+  # `rebuild_entries/2` only emits known levels.
+  @spec level(String.t()) :: atom()
+  defp level("low"), do: :low
+  defp level("medium"), do: :medium
+  defp level("high"), do: :high
 
   @spec higher_of(atom(), atom()) :: atom()
   defp higher_of(a, b) do

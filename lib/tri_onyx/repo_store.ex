@@ -42,7 +42,8 @@ defmodule TriOnyx.RepoStore do
 
   - session start: `sync_tree/2` fast-forwards each rw tree from its bare repo
   - session end: `commit_and_push/3` stages everything, commits with
-    provenance trailers, and pushes; a rejected push triggers fetch+merge,
+    provenance trailers, and pushes; a rejected push triggers fetch+merge
+    (the merge commit carries the higher of both sides' labels),
     and an unresolvable conflict is parked on `conflict/<agent>/<session>`
     in the bare repo (nothing is lost, main stays clean)
 
@@ -77,6 +78,7 @@ defmodule TriOnyx.RepoStore do
   require Logger
 
   alias TriOnyx.RepoStore.Sweeper
+  alias TriOnyx.RiskManifest
 
   @type repo_id :: {:agent, String.t()} | {:shared, String.t()}
   @type principal :: String.t() | :ro | :gw
@@ -393,7 +395,9 @@ defmodule TriOnyx.RepoStore do
                   "(exit #{code}): #{String.slice(output, 0, 500)} — attempting merge"
               )
 
-              case git_tree(gd, tree, ["merge", "--no-edit", "origin/#{@default_branch}"]) do
+              message = merge_message(gd, repo_id)
+
+              case git_tree(gd, tree, ["merge", "-m", message, "origin/#{@default_branch}"]) do
                 {_, 0} -> :ok
                 {out, c} -> recover_failed_merge(gd, tree, principal, repo_id, c, out)
               end
@@ -675,13 +679,51 @@ defmodule TriOnyx.RepoStore do
 
       {_output, _} ->
         with {_, 0} <- git_tree(gd, tree, ["fetch", "origin"]),
-             {_, 0} <- git_tree(gd, tree, ["merge", "--no-edit", "origin/#{@default_branch}"]),
+             message = merge_message(gd, repo_id),
+             {_, 0} <- git_tree(gd, tree, ["merge", "-m", message, "origin/#{@default_branch}"]),
              {_, 0} <- git_tree(gd, tree, ["push", "origin", @default_branch]) do
           :ok
         else
           _ ->
             park_conflict(gd, tree, principal, repo_id, session_id)
         end
+    end
+  end
+
+  # Git happily combines two principals' edits to one file. Each side's
+  # commit only labels its own edit, so the merge commit itself has to carry
+  # the higher labels for the combined file; otherwise whoever pushed last
+  # decides, and a low session relabels a high session's content. Fails
+  # closed to the unlabeled floor.
+  defp merge_message(gd, repo_id) do
+    upstream = "origin/#{@default_branch}"
+
+    # Two separate walks: in a single one, the newest commit would settle a
+    # path both sides touched.
+    sides =
+      Enum.map(["#{upstream}..HEAD", "HEAD..#{upstream}"], fn range ->
+        case git_in(gd, ["log" | RiskManifest.log_args()] ++ [range]) do
+          {out, 0} ->
+            RiskManifest.max_labels(out, repo_id)
+
+          {_out, _code} ->
+            {taint, sensitivity} = TriOnyx.Workspace.unlabeled_levels()
+            {to_string(taint), to_string(sensitivity)}
+        end
+      end)
+
+    subject = "Merge #{upstream}"
+
+    case Enum.reject(sides, &is_nil/1) do
+      [] ->
+        subject
+
+      labels ->
+        {taints, sensitivities} = Enum.unzip(labels)
+
+        subject <>
+          "\n\nTaint-Level: #{RiskManifest.highest(taints)}" <>
+          "\nSensitivity-Level: #{RiskManifest.highest(sensitivities)}"
     end
   end
 

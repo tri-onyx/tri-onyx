@@ -50,7 +50,8 @@ This page indexes the Architecture Decision Records (ADRs) and key design docume
   of truth; the gateway manages working trees under `workspace/trees/`
   (`trees/<agent>/self`, `trees/_ro/...`, `trees/_gw/...`). Read-only mounts
   show last-committed state; shared-repo write conflicts are parked on
-  `conflict/<agent>/<session>` branches.
+  `conflict/<agent>/<session>` branches. When git cleanly merges two agents'
+  edits to one file, the merge commit carries the higher of both sides' labels.
 
 **Consequences.** The security boundary is a kernel primitive instead of a
 custom driver; per-session provenance commits replace FUSE access logging as
