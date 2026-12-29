@@ -22,7 +22,7 @@ Per-agent chat and session view. Start a session, send prompts, and watch the li
 
 ### Approvals
 
-Pending [BCP](bcp.md) approvals appear as a badge in the navigation bar on every page, with a dropdown to approve or deny items inline.
+Pending [BCP](bcp.md) approvals appear as a badge in the navigation bar on every page, with a dropdown to approve or deny items inline. Pending actions (`SendEmail` and gated GitHub commands) are listed there too, with their complete input — recipients, subject and body, or the full command — so you can see exactly what you are approving.
 
 ## Gateway API
 
