@@ -219,10 +219,19 @@ a:hover { text-decoration: underline; }
   white-space: nowrap;
 }
 
-.notif-tool-brief {
-  color: var(--muted);
+/* Approval input is shown whole: wrap it, never clip it. */
+.notif-input {
+  color: var(--text);
   font-family: 'SF Mono', 'Fira Code', monospace;
   font-size: 11px;
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.notif-input-key {
+  display: block;
+  color: var(--muted);
 }
 
 .notif-justification {

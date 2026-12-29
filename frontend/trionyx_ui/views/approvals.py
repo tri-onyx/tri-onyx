@@ -3,7 +3,6 @@ import json
 from django.http import HttpResponse
 
 from trionyx_ui import gateway
-from trionyx_ui.tool_briefs import format_tool_brief
 from trionyx_ui.views.helpers import escape as _esc
 
 
@@ -60,6 +59,26 @@ def approval_action(request, item_id):
     return resp
 
 
+def _render_tool_input(tool_input: dict) -> str:
+    """Render every field of an action's input, in full.
+
+    This is what the human decides on, and the requesting agent wrote it, so
+    nothing may be dropped or truncated (the one-line tool briefs do both).
+    Shortest values come first so a padded field cannot push a short one,
+    such as an email recipient, out of view.
+    """
+    fields = [
+        (key, value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+        for key, value in tool_input.items()
+    ]
+    fields.sort(key=lambda field: len(field[1]))
+    return "".join(
+        f'<div class="notif-input"><span class="notif-input-key">{_esc(key)}</span>'
+        f'{_esc(value)}</div>'
+        for key, value in fields
+    )
+
+
 def _render_item(item: dict) -> str:
     kind = item.get("kind", "bcp")
     item_id = item.get("id", "")
@@ -86,7 +105,6 @@ def _render_item(item: dict) -> str:
         agent = _esc(item.get("agent_name", ""))
         tool = _esc(item.get("tool_name", ""))
         tool_input = item.get("tool_input", {})
-        brief = format_tool_brief(tool, tool_input)
         action_desc = f"{tool} for {agent}"
 
         desc = (
@@ -94,11 +112,9 @@ def _render_item(item: dict) -> str:
             f'<span class="notif-kind notif-kind-action">Action</span>'
             f'<span class="notif-agents">{agent}</span>'
             f'</div>'
-            f'<div class="notif-detail">{_esc(tool)}'
+            f'<div class="notif-detail">{_esc(tool)}</div>'
+            f'{_render_tool_input(tool_input)}'
         )
-        if brief:
-            desc += f' <span class="notif-tool-brief">{_esc(brief)}</span>'
-        desc += '</div>'
 
     return (
         f'<div class="notif-item" id="notif-{_esc(item_id)}">'
