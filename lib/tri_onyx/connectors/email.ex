@@ -116,6 +116,10 @@ defmodule TriOnyx.Connectors.Email do
 
   Uses `gen_smtp`'s MIME utilities to decode headers, extract text/html
   bodies, and enumerate attachments.
+
+  The input is attacker-controlled, so malformed mail always comes back as
+  `{:error, reason}`, and every string in the result is valid UTF-8 (invalid
+  bytes are replaced with U+FFFD) so callers can JSON-encode it.
   """
   @spec parse_mime(binary()) :: {:ok, map()} | {:error, String.t()}
   def parse_mime(raw_email) when is_binary(raw_email) do
@@ -142,9 +146,12 @@ defmodule TriOnyx.Connectors.Email do
         "attachments" => attachments
       }
 
-      {:ok, message}
+      {:ok, scrub_utf8(message)}
     rescue
       e -> {:error, "MIME parsing failed: #{Exception.message(e)}"}
+    catch
+      # :mimemail throws (rather than raises) on e.g. a bad Content-Type.
+      :throw, reason -> {:error, "MIME parsing failed: #{inspect(reason)}"}
     end
   end
 
@@ -368,6 +375,14 @@ defmodule TriOnyx.Connectors.Email do
   defp maybe_add_header(headers, key, value), do: headers ++ [{key, value}]
 
   # --- MIME extraction helpers ---
+
+  # Bodies without a declared charset (and `x-binaryenc` ones) come out of
+  # :mimemail as raw bytes, which Jason refuses to encode.
+  @spec scrub_utf8(term()) :: term()
+  defp scrub_utf8(value) when is_binary(value), do: String.replace_invalid(value)
+  defp scrub_utf8(value) when is_list(value), do: Enum.map(value, &scrub_utf8/1)
+  defp scrub_utf8(value) when is_map(value), do: Map.new(value, fn {k, v} -> {k, scrub_utf8(v)} end)
+  defp scrub_utf8(value), do: value
 
   @spec get_header([{String.t(), String.t()}], String.t()) :: String.t()
   defp get_header(headers, name) do
