@@ -1,0 +1,1 @@
+- 2026-12-30 | FIXED     | gateway-http | One malformed inbound email (bad Content-Type, or a non-UTF-8 body) crashed Email.Poller before last_uid was saved, so it was refetched on every restart until the gateway supervisor shut down | lib/tri_onyx/connectors/email.ex
