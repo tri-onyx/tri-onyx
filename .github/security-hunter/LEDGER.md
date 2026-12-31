@@ -1,0 +1,6 @@
+# Security Hunter Ledger
+
+- 2026-12-31 | FIXED     | sandbox-exec | Browser setup ran `uv run` as root from agent-writable /workspace before the network lockdown, executing a planted pyproject.toml build backend or .venv interpreter | runtime/entrypoint.sh
+- 2026-12-31 | DOWNGRADED| sandbox-exec | `check_category_rate/4` interns `:"cat#{cat}"` for any agent-supplied integer before validating it, and an unknown category then raises CaseClauseError (unbounded atoms, no rate limit, no error reply); needs a 1..3 guard. Requires forged runner frames (the BCPQuery tool caps at 5), so a live check of who can write the runner's stdout is needed | lib/tri_onyx/bcp/channel.ex
+- 2026-12-31 | DOWNGRADED| sandbox-exec | The network lockdown only programs `iptables` (IPv4); with IPv6 enabled on the Docker network, `network: none`/allowlist agents would have unfiltered IPv6 egress — not Docker's default, needs a live check and an ip6tables policy | runtime/entrypoint.sh
+- 2026-12-31 | DOWNGRADED| sandbox-exec | The final `uv run --script agent_runner.py` also starts in /workspace without --no-config, so an agent-written uv.toml may steer the runner's own dependency resolution (as tri_onyx, after lockdown); not tested | runtime/entrypoint.sh
