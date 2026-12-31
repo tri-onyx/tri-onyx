@@ -110,10 +110,14 @@ fi
 # different browser revision. Install any missing browsers now, while
 # network is still unrestricted. If browsers already match, this is a
 # fast no-op.
+#
+# This runs as root, and the container's cwd is the agent-writable
+# /workspace. `uv run` would build a pyproject.toml and execute a .venv it
+# finds there (--no-project does not cover the .venv), so start it from /.
 
 if [ "${TRI_ONYX_BROWSER:-}" = "true" ]; then
     log "Ensuring Python Playwright browsers are installed"
-    uv run --with playwright playwright install chromium 2>&1 | while read -r line; do log "  $line"; done || true
+    (cd / && uv run --no-project --no-config --with playwright playwright install chromium) 2>&1 | while read -r line; do log "  $line"; done || true
     chown -R tri_onyx:tri_onyx /opt/playwright-browsers 2>/dev/null || true
     chown -R tri_onyx:tri_onyx /opt/uv-cache 2>/dev/null || true
 fi
