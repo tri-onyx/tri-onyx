@@ -238,10 +238,12 @@ if [ "${TRI_ONYX_BROWSER:-}" = "true" ]; then
 
     # Create snapshot output directory inside the agent's own repo tree
     # (mounted rw at /workspace) so the agent can read snapshots via the
-    # Read tool.
+    # Read tool. The agent controls that tree and can leave a symlink at
+    # this path, so create it as tri_onyx: a root mkdir/chown would follow
+    # the link and hand the agent a system directory such as /etc.
     BROWSER_OUTPUT_DIR="/workspace/.playwright-cli"
-    mkdir -p "$BROWSER_OUTPUT_DIR"
-    chown tri_onyx:tri_onyx "$BROWSER_OUTPUT_DIR" 2>/dev/null || true
+    gosu tri_onyx mkdir -p "$BROWSER_OUTPUT_DIR" \
+        || log "WARNING: cannot create $BROWSER_OUTPUT_DIR, browser snapshots may fail"
 
     # Copy the browser stealth init script to a path the tri_onyx user can
     # read.  This JS is injected before any page script executes to hide
