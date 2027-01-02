@@ -2,6 +2,7 @@ defmodule TriOnyx.RepoStoreTest do
   use ExUnit.Case, async: false
 
   alias TriOnyx.AgentDefinition
+  alias TriOnyx.InformationClassifier
   alias TriOnyx.RepoStore
   alias TriOnyx.RepoStore.Sweeper
   alias TriOnyx.RiskManifest
@@ -497,6 +498,91 @@ defmodule TriOnyx.RepoStoreTest do
       assert {:error, _reason} = Workspace.review_artifacts(["shared/broken/x.md"], "sondre")
 
       assert {:ok, %{"taint_level" => "high"}} = RiskManifest.lookup("shared/broken/x.md")
+    end
+  end
+
+  describe "content kept out of git history" do
+    setup do
+      RiskManifest.clear()
+      on_exit(fn -> RiskManifest.clear() end)
+
+      definition = %AgentDefinition{name: "news", tools: ["Read", "Write"], system_prompt: "x"}
+      :ok = RepoStore.ensure_tree("news", {:agent, "news"})
+      {:ok, definition: definition, tree: RepoStore.tree_dir("news", {:agent, "news"})}
+    end
+
+    # The tree outlives the session, so a file the commit skips is still
+    # readable by the next one and must count toward its read floor.
+    for {label, files} <- [
+          {"ignored by an agent-written .gitignore",
+           [{".gitignore", "*\n"}, {"memory/tomorrow.md", "payload\n"}]},
+          {"inside a .git directory", [{".git/payload.md", "payload\n"}]},
+          {"named as an empty directory", [{"payload-as-a-name/", nil}]},
+          {"inside a nested .git directory", [{"docs/.git/payload.md", "payload\n"}]}
+        ] do
+      test "a file #{label} keeps the session's labels", %{definition: definition, tree: tree} do
+        write_files(tree, unquote(Macro.escape(files)))
+
+        {:ok, _} = Workspace.commit_session(definition, "s1", :high, :medium)
+
+        assert {:ok, paths} = RepoStore.ls_tree({:agent, "news"})
+        refute Enum.any?(paths, &(&1 =~ "payload" or &1 =~ "tomorrow"))
+
+        assert read_floor(definition) == {:high, :medium},
+               "content written by a high-taint session survived into the next session's " <>
+                 "/workspace without raising its read floor"
+
+        # A later low session does not launder it, and a manifest rebuild
+        # (gateway restart) does not forget it.
+        {:ok, _} = Workspace.commit_session(definition, "s2", :low, :low)
+        RiskManifest.reload()
+
+        assert read_floor(definition) == {:high, :medium}
+      end
+    end
+
+    test "changes git refuses to commit keep the session's labels",
+         %{definition: definition, tree: tree} do
+      # "git~1" is an invalid path under core.protectNTFS, failing `git add`.
+      write_files(tree, [{"git~1", "x\n"}, {"payload.md", "payload\n"}])
+
+      {:ok, [{_, {:error, _}}]} = Workspace.commit_session(definition, "s1", :high, :low)
+
+      assert read_floor(definition) == {:high, :low}
+    end
+
+    test "the labels clear once the content is gone", %{definition: definition, tree: tree} do
+      write_files(tree, [{".git/payload.md", "payload\n"}])
+      {:ok, _} = Workspace.commit_session(definition, "s1", :high, :high)
+
+      File.rm_rf!(Path.join(tree, ".git"))
+      {:ok, _} = Workspace.commit_session(definition, "s2", :low, :low)
+
+      assert read_floor(definition) == {:low, :low}
+    end
+
+    test "a high session that leaves nothing behind does not raise the floor",
+         %{definition: definition, tree: tree} do
+      write_files(tree, [{"NOTES.md", "clean\n"}])
+      {:ok, _} = Workspace.commit_session(definition, "s1", :low, :low)
+      {:ok, _} = Workspace.commit_session(definition, "s2", :high, :high)
+
+      assert read_floor(definition) == {:low, :low}
+    end
+
+    defp write_files(tree, files) do
+      for {rel, content} <- files do
+        path = Path.join(tree, rel)
+        File.mkdir_p!(Path.dirname(path))
+        if content, do: File.write!(path, content), else: File.mkdir_p!(path)
+      end
+    end
+
+    defp read_floor(definition) do
+      %{taint: taint, sensitivity: sensitivity} =
+        InformationClassifier.classify_readable_repos(definition)
+
+      {taint, sensitivity}
     end
   end
 end

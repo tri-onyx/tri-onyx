@@ -23,6 +23,7 @@ defmodule TriOnyx.Workspace do
 
   require Logger
 
+  alias TriOnyx.InformationClassifier
   alias TriOnyx.RepoStore
 
   # Shared repos every installation has. `core` holds AGENTS.md +
@@ -197,6 +198,10 @@ defmodule TriOnyx.Workspace do
   in the parked commit's trailers and is picked up if the branch is
   merged.
 
+  Content the commit could not capture (ignored files, `.git` entries)
+  stays in the tree for the next session, so the session's labels are
+  recorded against the tree itself — see `off_history_labels/2`.
+
   Returns `{:ok, results}` with one `{repo_ref, result}` per rw repo.
   """
   @spec commit_session(TriOnyx.AgentDefinition.t(), String.t(), atom() | nil, atom() | nil) ::
@@ -257,6 +262,10 @@ defmodule TriOnyx.Workspace do
               "Workspace: commit failed for #{definition.name}/#{session_id} " <>
                 "on #{RepoStore.ref(repo)}: #{inspect(reason)}"
             )
+        end
+
+        if taint_level != nil do
+          record_off_history(definition.name, repo, taint_level, sensitivity_level || :low)
         end
 
         {RepoStore.ref(repo), result}
@@ -562,12 +571,53 @@ defmodule TriOnyx.Workspace do
     end
   end
 
+  @doc """
+  Risk labels `{taint, sensitivity}` of the content in an agent's working
+  tree that git history does not carry, `{:low, :low}` when there is none.
+
+  The risk manifest only describes committed paths, but an rw tree outlives
+  the session: whatever a session leaves uncommitted is readable by the
+  next one. These labels are the max over every session that ended with
+  such content present, and clear once it is gone.
+  """
+  @spec off_history_labels(String.t(), RepoStore.repo_id()) :: {atom(), atom()}
+  def off_history_labels(agent_name, repo) do
+    case File.read(RepoStore.off_history_labels_path(agent_name, repo)) do
+      {:ok, content} ->
+        case String.split(content) do
+          [taint, sensitivity] -> {level(taint), level(sensitivity)}
+          _ -> @unlabeled_levels
+        end
+
+      {:error, :enoent} ->
+        {:low, :low}
+
+      {:error, _} ->
+        @unlabeled_levels
+    end
+  end
+
   @doc "Canonical path for a file in a specific repo."
   @spec canonical_for_repo(RepoStore.repo_id(), String.t()) :: String.t()
   def canonical_for_repo({:agent, name}, rel), do: "agents/#{name}/#{rel}"
   def canonical_for_repo({:shared, name}, rel), do: "shared/#{name}/#{rel}"
 
   # --- Private Helpers ---
+
+  @spec record_off_history(String.t(), RepoStore.repo_id(), atom(), atom()) :: :ok
+  defp record_off_history(agent_name, repo, taint, sensitivity) do
+    path = RepoStore.off_history_labels_path(agent_name, repo)
+
+    if RepoStore.off_history_content?(agent_name, repo) do
+      {old_taint, old_sensitivity} = off_history_labels(agent_name, repo)
+      taint = InformationClassifier.higher_level(taint, old_taint)
+      sensitivity = InformationClassifier.higher_level(sensitivity, old_sensitivity)
+      File.write!(path, "#{taint} #{sensitivity}\n")
+    else
+      _ = File.rm(path)
+      :ok
+    end
+  end
 
   # Seeds the core shared repo with personality files — from
   # workspace.template when present, inline placeholders otherwise.

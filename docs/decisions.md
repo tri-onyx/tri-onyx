@@ -46,6 +46,8 @@ This page indexes the Architecture Decision Records (ADRs) and key design docume
 - **Gateway-only git.** Working trees contain no `.git`. At session end the
   gateway commits each session's changes per repo with `Taint-Level`/
   `Sensitivity-Level` provenance trailers and pushes to the bare repo.
+  Content a commit cannot capture (ignored files, `.git` entries) keeps the
+  session's labels on the tree, raising the read floor of later sessions.
 - **Clone-per-agent sync.** Bare repos under `workspace/bare/` are the source
   of truth; the gateway manages working trees under `workspace/trees/`
   (`trees/<agent>/self`, `trees/_ro/...`, `trees/_gw/...`). Read-only mounts

@@ -148,7 +148,9 @@ defmodule TriOnyx.InformationClassifier do
   defines what the session can see, so the session's read-taint floor is
   the max taint/sensitivity recorded in the risk manifest across every
   readable repo (its own, each `repos_write` clone, and each `repos_read`
-  checkout). Computed once at session start.
+  checkout). Content an earlier session left in an rw tree without it
+  reaching git history is not in the manifest, so its labels are added from
+  `TriOnyx.Workspace.off_history_labels/2`. Computed once at session start.
 
   Computing it once is only sound because of `TriOnyx.RepoStore`'s mount
   stability invariant: no tree mounted into a running container changes
@@ -175,7 +177,20 @@ defmodule TriOnyx.InformationClassifier do
         "readable repos (no labeled content)"
       end
 
-    %{taint: taint, sensitivity: sensitivity, reason: reason}
+    Enum.reduce(
+      [self_repo | write],
+      %{taint: taint, sensitivity: sensitivity, reason: reason},
+      fn repo, acc ->
+        {t, s} = TriOnyx.Workspace.off_history_labels(definition.name, repo)
+        combined = higher_levels(acc, %{taint: t, sensitivity: s})
+
+        if {combined.taint, combined.sensitivity} == {acc.taint, acc.sensitivity} do
+          acc
+        else
+          %{combined | reason: "uncommitted content left in #{TriOnyx.RepoStore.ref(repo)}"}
+        end
+      end
+    )
   end
 
   @doc """

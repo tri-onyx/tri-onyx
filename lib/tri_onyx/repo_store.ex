@@ -599,6 +599,52 @@ defmodule TriOnyx.RepoStore do
     end
   end
 
+  @doc """
+  True if a principal's working tree holds content that is not in its git
+  history: files hidden by an agent-written `.gitignore`, anything under a
+  `.git` entry, named empty directories, or changes that failed to commit.
+
+  Compares the disk with the index rather than asking `git status`, which
+  is blind to all but the last of those. Errs on the side of `true`.
+  """
+  @spec off_history_content?(principal(), repo_id()) :: boolean()
+  def off_history_content?(principal, repo_id) do
+    gd = gitdir(principal, repo_id)
+    tree = tree_dir(principal, repo_id)
+
+    if File.dir?(gd) and File.dir?(tree) do
+      with {_, 0} <-
+             git_tree(gd, tree, ["diff", "--quiet", "--ignore-submodules=all", "HEAD", "--"]),
+           {tracked, 0} <- git_tree(gd, tree, ["ls-files", "-z", "--full-name"]),
+           {on_disk, 0} <-
+             System.cmd("find", [".", "(", "!", "-type", "d", "-o", "-empty", ")", "-print0"],
+               cd: tree
+             ) do
+        # An empty tree lists itself; `memory` is seeded by the gateway.
+        known = tracked |> String.split(<<0>>, trim: true) |> MapSet.new() |> MapSet.put("memory")
+
+        on_disk
+        |> String.split(<<0>>, trim: true)
+        |> Enum.reject(&(&1 == "."))
+        |> Enum.any?(fn "./" <> path -> not MapSet.member?(known, path) end)
+      else
+        _ -> true
+      end
+    else
+      false
+    end
+  end
+
+  @doc """
+  Path of the gateway-only file recording the risk labels of a tree's
+  off-history content (see `Workspace.off_history_labels/2`). Kept in the
+  git dir, which no container mounts.
+  """
+  @spec off_history_labels_path(principal(), repo_id()) :: String.t()
+  def off_history_labels_path(principal, repo_id) do
+    Path.join(gitdir(principal, repo_id), "off-history-labels")
+  end
+
   @doc "Reads a file from a repo at a specific commit (`git show sha:path`)."
   @spec read_file_at_commit(repo_id(), String.t(), String.t()) ::
           {:ok, binary()} | {:error, term()}
